@@ -1,0 +1,231 @@
+import wangluo.trust.{clock, extend, frame, guard, paper, verify}
+
+pub const limit: usize = 8
+const slots: usize = 32
+const budget: usize = 64
+
+pub enum Verdict: u8 {
+    valid = 0
+    format = 1
+    strict = 2
+    stale = 3
+    host = 4
+    scope = 5
+    core = 6
+    depth = 7
+    cycle = 8
+    unknown = 9
+    signed = 10
+}
+
+Verdict : Copy {}
+
+pub view Bundle {
+    pub data: &[u8]
+    pub spans: &[frame.Span]
+}
+
+Bundle : Copy {}
+
+pub view Request {
+    pub leaf: &[u8]
+    pub extra: Bundle
+    pub roots: Bundle
+    pub host: &[u8]
+}
+
+Request : Copy {}
+
+struct Stack {
+    slot: [usize; 9]
+    next: [usize; 9]
+    below: [usize; 9]
+    top: usize
+}
+
+struct State {
+    used: [u8; 32]
+    steps: usize
+    best: u8
+    now: u64
+}
+
+fn decode(code: u8) -> Verdict {
+    const table: [Verdict; 11] = [
+        Verdict.valid,
+        Verdict.format,
+        Verdict.strict,
+        Verdict.stale,
+        Verdict.host,
+        Verdict.scope,
+        Verdict.core,
+        Verdict.depth,
+        Verdict.cycle,
+        Verdict.unknown,
+        Verdict.signed,
+    ]
+    const index = code.into<usize>()
+    early index >= table.len() => Verdict.unknown
+    table[index]
+}
+
+fn rank(code: u8) -> u8 {
+    const table: [u8; 11] = [6, 1, 2, 5, 5, 5, 5, 4, 4, 0, 3]
+    const index = code.into<usize>()
+    early index >= table.len() => 0
+    table[index]
+}
+
+fn status(state: u8) -> u8 {
+    early state == extend.Status.strict.raw() => Verdict.strict.raw()
+    Verdict.format.raw()
+}
+
+fn equal(left: &[u8], right: &[u8]) -> bool {
+    early left.len() != right.len() => false
+    for index in 0..left.len() {
+        early left[index] != right[index] => false
+    }
+    true
+}
+
+fn leaf(bytes: &[u8], item: paper.Paper, host: &[u8], now: u64) -> u8 {
+    early !clock.active(item.identity.window.start, item.identity.window.end, now) => Verdict.stale.raw()
+    early !guard.host(bytes, item.detail, host) => Verdict.host.raw()
+    early item.detail.has(extend.Flag.role) && !item.detail.has(extend.Flag.server) => Verdict.scope.raw()
+    early item.detail.has(extend.Flag.scope) && !item.detail.uses(extend.Scope.sign) => Verdict.scope.raw()
+    Verdict.valid.raw()
+}
+
+fn policy(item: paper.Paper, below: usize, now: u64) -> u8 {
+    early !clock.active(item.identity.window.start, item.identity.window.end, now) => Verdict.stale.raw()
+    early !item.detail.has(extend.Flag.parent) => Verdict.core.raw()
+    early item.detail.has(extend.Flag.limit) && below > item.detail.limit.into<usize>() => Verdict.core.raw()
+    early item.detail.has(extend.Flag.scope) && !item.detail.uses(extend.Scope.issue) => Verdict.scope.raw()
+    Verdict.valid.raw()
+}
+
+fn increment(same: bool) -> usize {
+    early same => 0
+    1
+}
+
+State : Self {
+    fn note(self: &var Self, code: u8) -> bool {
+        early rank(code) <= rank(self.best) => true
+        self.best = code
+        true
+    }
+}
+
+Stack : Self {
+    fn push(self: &var Self, index: usize, add: usize) {
+        const next = self.top + 1
+        self.slot[next] = index + 1
+        self.next[next] = 0
+        self.below[next] = self.below[self.top] + add
+        self.top = next
+    }
+    fn pop(self: &var Self, state: &var State) -> bool {
+        early self.top == 0 => false
+        const last = self.slot[self.top] - 1
+        state.used[last] = 0
+        self.top -= 1
+        true
+    }
+}
+
+Request : Self {
+    fn slice(self: &Self, slot: usize) -> &[u8] {
+        early slot == 0 => self.leaf
+        const span = self.extra.spans[slot - 1]
+        &self.extra.data[span.start..span.end]
+    }
+    fn visited(self: &Self, stack: &Stack, next: &[u8]) -> bool {
+        for level in 0..stack.top + 1 {
+            early equal(self.slice(stack.slot[level]), next) => true
+        }
+        false
+    }
+    fn direct(self: Self, item: paper.Paper) -> u8 {
+        for index in 0..self.roots.spans.len() {
+            const span = self.roots.spans[index]
+            const root = &self.roots.data[span.start..span.end]
+            early !equal(self.leaf, root) => continue
+            const signer = verify.Signer { data: self.leaf, key: item.identity.key }
+            const target = verify.Target { data: self.leaf, proof: item.proof }
+            early signer.check(target) => Verdict.valid.raw()
+            early true => Verdict.signed.raw()
+        }
+        Verdict.unknown.raw()
+    }
+    fn anchor(self: Self, stack: &Stack, state: &var State) -> bool {
+        const body = self.slice(stack.slot[stack.top])
+        const current = paper.parse(body).paper
+        const below = stack.below[stack.top]
+        for index in 0..self.roots.spans.len() {
+            const span = self.roots.spans[index]
+            const root = &self.roots.data[span.start..span.end]
+            const parsed = paper.parse(root)
+            early parsed.state != extend.Status.valid.raw() => continue
+            const found = parsed.paper
+            early !frame.same(body, current.identity.parent, root, found.identity.owner) => continue
+            const signer = verify.Signer { data: root, key: found.identity.key }
+            const target = verify.Target { data: body, proof: current.proof }
+            const signed = signer.check(target)
+            early !signed && state.note(Verdict.signed.raw()) => continue
+            const code = policy(found, below, state.now)
+            early code != Verdict.valid.raw() && state.note(code) => continue
+            early true => true
+        }
+        false
+    }
+    fn step(self: Self, stack: &var Stack, state: &var State) -> bool {
+        const depth = stack.top
+        const body = self.slice(stack.slot[depth])
+        const current = paper.parse(body).paper
+        const count = self.extra.spans.len()
+        loop {
+            const index = stack.next[depth]
+            early index >= count || index >= slots || state.steps >= budget => break false
+            stack.next[depth] = index + 1
+            const span = self.extra.spans[index]
+            const next = &self.extra.data[span.start..span.end]
+            const parsed = paper.parse(next)
+            early parsed.state != extend.Status.valid.raw() && state.note(status(parsed.state)) => continue
+            const found = parsed.paper
+            early !frame.same(body, current.identity.parent, next, found.identity.owner) => continue
+            const seen = state.used[index] != 0 || self.visited(stack, next)
+            early seen && state.note(Verdict.cycle.raw()) => continue
+            const signer = verify.Signer { data: next, key: found.identity.key }
+            const target = verify.Target { data: body, proof: current.proof }
+            const signed = signer.check(target)
+            early !signed && state.note(Verdict.signed.raw()) => continue
+            const code = policy(found, stack.below[depth], state.now)
+            early code != Verdict.valid.raw() && state.note(code) => continue
+            early depth >= limit && state.note(Verdict.depth.raw()) => continue
+            state.used[index] = 1
+            state.steps += 1
+            const same = frame.same(next, found.identity.owner, next, found.identity.parent)
+            stack.push(index, increment(same))
+            break true
+        }
+    }
+    pub fn check(self: Self, now: u64) -> Verdict {
+        const parsed = paper.parse(self.leaf)
+        early parsed.state != extend.Status.valid.raw() => decode(status(parsed.state))
+        const item = parsed.paper
+        const first = leaf(self.leaf, item, self.host, now)
+        early first != Verdict.valid.raw() => decode(first)
+        const matched = self.direct(item)
+        early matched != Verdict.unknown.raw() => decode(matched)
+        let stack = Stack { slot: [0; 9], next: [0; 9], below: [0; 9], top: 0 }
+        let state = State { used: [0; 32], steps: 0, best: Verdict.unknown.raw(), now }
+        loop {
+            const fresh = stack.next[stack.top] == 0
+            early fresh && self.anchor(&stack, &var state) => break Verdict.valid
+            early self.step(&var stack, &var state) => continue
+            early !stack.pop(&var state) => break decode(state.best)
+        }
+    }
+}

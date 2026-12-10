@@ -1,0 +1,166 @@
+import wangluo.endpoint
+import wangluo.name.text
+import wangluo.trust.{extend, frame}
+
+const limit: usize = 255
+const segment: usize = 63
+const narrow: usize = 4
+const wide: usize = 16
+const shift: u16 = 8
+
+enum Mark: u8 {
+    star = 42
+    dash = 45
+    dot = 46
+    zero = 48
+    nine = 57
+    lower = 97
+    tail = 122
+}
+
+fn letter(byte: u8) -> bool {
+    const folded = text.fold(byte)
+    folded >= Mark.lower.raw() && folded <= Mark.tail.raw()
+}
+
+fn symbol(byte: u8) -> bool {
+    early byte >= Mark.zero.raw() && byte <= Mark.nine.raw() => true
+    letter(byte) || byte == Mark.dash.raw()
+}
+
+fn label(bytes: &[u8], start: usize, end: usize) -> bool {
+    const width = end - start
+    early width == 0 || width > segment => false
+    early bytes[start] == Mark.dash.raw() || bytes[end - 1] == Mark.dash.raw() => false
+    for index in start..end {
+        early !symbol(bytes[index]) => false
+    }
+    true
+}
+
+fn word(bytes: &[u8], start: usize, end: usize) -> bool {
+    for index in start..end {
+        early letter(bytes[index]) => true
+    }
+    false
+}
+
+fn valid(bytes: &[u8], require: bool) -> bool {
+    early bytes.len() == 0 || bytes.len() > limit => false
+    let start: usize = 0
+    for index in 0..bytes.len() {
+        early bytes[index] != Mark.dot.raw() => continue
+        early !label(bytes, start, index) => false
+        start = index + 1
+    }
+    early !label(bytes, start, bytes.len()) => false
+    early require => word(bytes, start, bytes.len())
+    true
+}
+
+fn split(bytes: &[u8]) -> Option<usize> {
+    for index in 0..bytes.len() {
+        early bytes[index] == Mark.dot.raw() => Option.some(index)
+    }
+    Option.none
+}
+
+fn deep(bytes: &[u8]) -> bool {
+    switch split(bytes) {
+        Option.some(found) => found > 0
+        Option.none => false
+    }
+}
+
+view Target {
+    bytes: &[u8]
+}
+
+Target : Copy {}
+
+Target : Self {
+    fn star(self: Self, pattern: &[u8]) -> bool {
+        early pattern.len() < narrow => false
+        early pattern[0] != Mark.star.raw() || pattern[1] != Mark.dot.raw() => false
+        const suffix = &pattern[2..]
+        early !valid(suffix, true) || !deep(suffix) => false
+        const cut = switch split(self.bytes) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early cut == 0 || cut + 1 >= self.bytes.len() => false
+        text.equal(&self.bytes[cut + 1..], suffix)
+    }
+    fn compare(self: Self, pattern: &[u8]) -> bool {
+        early has(pattern, Mark.star.raw()) => self.star(pattern)
+        early !valid(pattern, false) => false
+        text.equal(pattern, self.bytes)
+    }
+}
+
+fn four(raw: &[u8], target: endpoint.Four) -> bool {
+    early raw.len() != narrow => false
+    for index in 0..narrow {
+        early raw[index] != target.octets[index] => false
+    }
+    true
+}
+
+fn six(raw: &[u8], target: endpoint.Six) -> bool {
+    early raw.len() != wide => false
+    for index in 0..target.segments.len() {
+        const word = target.segments[index]
+        early raw[index * 2] != (word >> shift).as<u8>() => false
+        early raw[index * 2 + 1] != word.as<u8>() => false
+    }
+    true
+}
+
+fn address(data: &[u8], names: frame.Span, target: text.Host) -> bool {
+    let reader = frame.Reader.range(data, names)
+    loop {
+        early reader.done() => break false
+        const item = switch reader.next() {
+            Option.some(found) => found
+            Option.none => break false
+        }
+        early item.tag != frame.Tag.address.raw() => continue
+        const raw = &data[item.body.start..item.body.end]
+        const hit = switch target.family {
+            text.Family.four => four(raw, target.four)
+            text.Family.six => six(raw, target.six)
+        }
+        early hit => break true
+    }
+}
+
+fn has(bytes: &[u8], mark: u8) -> bool {
+    for index in 0..bytes.len() {
+        early bytes[index] == mark => true
+    }
+    false
+}
+
+fn domain(data: &[u8], names: frame.Span, target: Target) -> bool {
+    early !valid(target.bytes, true) => false
+    let reader = frame.Reader.range(data, names)
+    loop {
+        early reader.done() => break false
+        const item = switch reader.next() {
+            Option.some(found) => found
+            Option.none => break false
+        }
+        early item.tag != frame.Tag.host.raw() => continue
+        const pattern = &data[item.body.start..item.body.end]
+        early target.compare(pattern) => break true
+    }
+}
+
+pub fn host(data: &[u8], detail: extend.Summary, target: &[u8]) -> bool {
+    early !detail.has(extend.Flag.names) => false
+    const source = text.Source { bytes: target }
+    switch source.host() {
+        Option.some(found) => address(data, detail.names, found)
+        Option.none => domain(data, detail.names, Target { bytes: target })
+    }
+}

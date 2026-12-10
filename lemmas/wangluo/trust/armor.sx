@@ -1,0 +1,176 @@
+import wangluo.trust.frame
+import wenzi.base
+
+const step: usize = 4
+
+enum Mark: u8 {
+    tab = 9
+    line = 10
+    feed = 13
+    space = 32
+    dash = 45
+    equal = 61
+}
+
+pub view Store {
+    pub data: &[u8]
+    pub spans: &[frame.Span]
+}
+
+Store : Copy {}
+
+struct Cursor {
+    at: usize
+    used: usize
+    start: usize
+}
+
+struct Chunk {
+    bytes: [u8; 4]
+    fill: usize
+    done: u8
+}
+
+view Source {
+    data: &[u8]
+}
+
+Source : Copy {}
+
+fn gap(byte: u8) -> bool {
+    early byte == Mark.space.raw() || byte == Mark.tab.raw() => true
+    byte == Mark.line.raw() || byte == Mark.feed.raw()
+}
+
+Source : Self {
+    fn same(self: Self, at: usize, want: &[u8]) -> bool {
+        early want.len() > self.data.len() - at => false
+        for index in 0..want.len() {
+            early self.data[at + index] != want[index] => false
+        }
+        true
+    }
+    fn tail(self: Self, at: usize, allow: bool) -> Option<usize> {
+        early at == self.data.len() && allow => Option.some(at)
+        early at >= self.data.len() => Option.none
+        early self.data[at] == Mark.line.raw() => Option.some(at + 1)
+        early self.data[at] != Mark.feed.raw() => Option.none
+        early at + 1 >= self.data.len() || self.data[at + 1] != Mark.line.raw() => Option.none
+        Option.some(at + 2)
+    }
+    fn header(self: Self, at: usize) -> Option<usize> {
+        const want: [u8; 27] = [45, 45, 45, 45, 45, 66, 69, 71, 73, 78, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 45, 45, 45, 45, 45]
+        early !self.same(at, &want) => Option.none
+        self.tail(at + want.len(), false)
+    }
+    fn footer(self: Self, at: usize) -> Option<usize> {
+        const want: [u8; 25] = [45, 45, 45, 45, 45, 69, 78, 68, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 45, 45, 45, 45, 45]
+        early !self.same(at, &want) => Option.none
+        self.tail(at + want.len(), true)
+    }
+}
+
+fn mark(byte: u8) -> u8 {
+    early byte == Mark.equal.raw() => 1
+    0
+}
+
+Chunk : Self {
+    fn flush(self: &var Self, out: &var [u8]) -> Option<usize> {
+        self.done = mark(self.bytes[step - 1])
+        const wrote = base.Format.standard.decode(&self.bytes, out)?
+        early wrote == 0 => Option.none
+        self.fill = 0
+        Option.some(wrote)
+    }
+    fn push(self: &var Self, byte: u8, out: &var [u8]) -> Option<usize> {
+        early self.done != 0 => Option.none
+        self.bytes[self.fill] = byte
+        self.fill += 1
+        early self.fill < step => Option.some(0)
+        self.flush(out)
+    }
+}
+
+fn valid(bytes: &[u8]) -> bool {
+    let reader = frame.Reader.from(bytes)
+    const zero = frame.Span { start: 0, end: 0 }
+    const item = switch reader.expect(frame.Tag.sequence.raw()) {
+        Option.some(found) => found
+        Option.none => frame.Item { tag: 0, total: zero, body: zero }
+    }
+    item.tag == frame.Tag.sequence.raw() && reader.done()
+}
+
+Cursor : Self {
+    fn skip(self: &var Self, data: &[u8]) {
+        loop {
+            early self.at >= data.len() || !gap(data[self.at]) => break
+            self.at += 1
+        }
+    }
+    fn finish(self: &var Self, data: &[u8], fill: usize, out: &[u8]) -> Option<frame.Span> {
+        const source = Source { data }
+        const after = source.footer(self.at)?
+        self.at = after
+        early fill != 0 || self.used == self.start => Option.none
+        early !valid(&out[self.start..self.used]) => Option.none
+        Option.some(frame.Span { start: self.start, end: self.used })
+    }
+    fn next(self: &var Self) -> bool {
+        self.at += 1
+        true
+    }
+    fn wrap(self: &var Self, data: &[u8], count: usize) -> bool {
+        const byte = data[self.at]
+        early count == 0 => false
+        early byte == Mark.line.raw() => self.next()
+        early byte != Mark.feed.raw() => false
+        early self.at + 1 >= data.len() || data[self.at + 1] != Mark.line.raw() => false
+        self.at += 2
+        true
+    }
+    fn line(self: &var Self, data: &[u8], chunk: &var Chunk, out: &var [u8]) -> bool {
+        let count: usize = 0
+        loop {
+            early self.at >= data.len() => break false
+            const byte = data[self.at]
+            early byte == Mark.line.raw() || byte == Mark.feed.raw() => break self.wrap(data, count)
+            const added = switch chunk.push(byte, &var out[self.used..]) {
+                Option.some(size) => size
+                Option.none => out.len() + 1
+            }
+            early added > out.len() => break false
+            self.used += added
+            self.at += 1
+            count += 1
+        }
+    }
+    fn block(self: &var Self, data: &[u8], out: &var [u8]) -> Option<frame.Span> {
+        const source = Source { data }
+        const next = source.header(self.at)?
+        self.at = next
+        self.start = self.used
+        let chunk = Chunk { bytes: [0; 4], fill: 0, done: 0 }
+        loop {
+            early self.at >= data.len() => break Option.none
+            early data[self.at] == Mark.dash.raw() => break self.finish(data, chunk.fill, out)
+            early !self.line(data, &var chunk, out) => break Option.none
+        }
+    }
+}
+
+pub fn decode(source: &[u8], out: &var [u8], spans: &var [frame.Span]) -> Option<usize> {
+    let cursor = Cursor { at: 0, used: 0, start: 0 }
+    let count: usize = 0
+    loop {
+        cursor.skip(source)
+        early cursor.at >= source.len() => break
+        early count >= spans.len() => Option.none
+        const span = cursor.block(source, out)?
+        spans[count] = span
+        count += 1
+    }
+    early count == 0 => Option.none
+    Option.some(count)
+}

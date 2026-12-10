@@ -1,0 +1,227 @@
+pub enum Tag: u8 {
+    boolean = 0x01
+    integer = 0x02
+    bits = 0x03
+    octets = 0x04
+    null = 0x05
+    object = 0x06
+    short = 0x17
+    wide = 0x18
+    sequence = 0x30
+    set = 0x31
+    origin = 0x81
+    host = 0x82
+    address = 0x87
+    zero = 0xa0
+    one = 0xa1
+    two = 0xa2
+    three = 0xa3
+}
+
+Tag : Copy {}
+
+const mask: u8 = 0x1f
+const high: u8 = 0x80
+const low: u8 = 0x7f
+const truth: u8 = 0xff
+const limit: usize = 4
+const shift: usize = 8
+
+pub struct Span {
+    pub start: usize
+    pub end: usize
+}
+
+Span : Copy {}
+
+pub struct Item {
+    pub tag: u8
+    pub total: Span
+    pub body: Span
+}
+
+Item : Copy {}
+
+pub struct Bits {
+    pub spare: u8
+    pub body: Span
+}
+
+Bits : Copy {}
+
+pub view Source {
+    pub data: &[u8]
+}
+
+Source : Copy {}
+
+pub view Reader {
+    pub data: &[u8]
+    pub at: usize
+    pub end: usize
+}
+
+Span : Self {
+    pub fn size(self: Self) -> usize {
+        self.end - self.start
+    }
+}
+
+pub fn null(item: Item) -> bool {
+    item.tag == Tag.null.raw() && item.body.size() == 0
+}
+
+pub fn same(left: &[u8], first: Span, right: &[u8], second: Span) -> bool {
+    const length = first.size()
+    early length != second.size() => false
+    for index in 0..length {
+        early left[first.start + index] != right[second.start + index] => false
+    }
+    true
+}
+
+fn measure(data: &[u8], at: usize, end: usize) -> Option<Span> {
+    early at >= end => Option.none
+    const first = data[at]
+    early first < high => Option.some(Span { start: at + 1, end: first.into<usize>() })
+    early first == high => Option.none
+    const count = (first & low).into<usize>()
+    early count == 0 || count > limit => Option.none
+    early count > end - at - 1 => Option.none
+    early data[at + 1] == 0 => Option.none
+    let length: usize = 0
+    for index in 0..count {
+        length = (length << shift) | data[at + 1 + index].into<usize>()
+    }
+    early length < high.into<usize>() => Option.none
+    Option.some(Span { start: at + 1 + count, end: length })
+}
+
+Reader : Self {
+    pub fn from(data: &[u8]) -> Self {
+        Reader { data, at: 0, end: data.len() }
+    }
+    pub fn range(data: &[u8], span: Span) -> Self {
+        Reader { data, at: span.start, end: span.end }
+    }
+    pub fn done(self: &Self) -> bool {
+        self.at == self.end
+    }
+    pub fn peek(self: &Self) -> Option<u8> {
+        early self.at >= self.end => Option.none
+        Option.some(self.data[self.at])
+    }
+    pub fn next(self: &var Self) -> Option<Item> {
+        early self.at >= self.end => Option.none
+        const begin = self.at
+        const tag = self.data[begin]
+        early (tag & mask) == mask => Option.none
+        const info = measure(self.data, begin + 1, self.end)?
+        const start = info.start
+        const length = info.end
+        early length > self.end - start => Option.none
+        const finish = start + length
+        self.at = finish
+        const total = Span { start: begin, end: finish }
+        const body = Span { start, end: finish }
+        Option.some(Item { tag, total, body })
+    }
+    pub fn expect(self: &var Self, tag: u8) -> Option<Item> {
+        const item = self.next()?
+        early item.tag != tag => Option.none
+        Option.some(item)
+    }
+    pub fn child(self: &Self, item: Item) -> Reader {
+        Reader { data: self.data, at: item.body.start, end: item.body.end }
+    }
+}
+
+fn lower(left: usize, right: usize) -> usize {
+    early left < right => left
+    right
+}
+
+Source : Self {
+    pub fn less(self: Self, first: Span, next: Span) -> bool {
+        const left = first.size()
+        const right = next.size()
+        const span = lower(left, right)
+        for index in 0..span {
+            const one = self.data[first.start + index]
+            const two = self.data[next.start + index]
+            early one < two => true
+            early one > two => false
+        }
+        left < right
+    }
+    pub fn equal(self: Self, span: Span, want: &[u8]) -> bool {
+        early span.size() != want.len() => false
+        for index in 0..want.len() {
+            early self.data[span.start + index] != want[index] => false
+        }
+        true
+    }
+    pub fn boolean(self: Self, item: Item) -> Option<bool> {
+        early item.tag != Tag.boolean.raw() => Option.none
+        early item.body.size() != 1 => Option.none
+        const byte = self.data[item.body.start]
+        early byte == 0 => Option.some(false)
+        early byte == truth => Option.some(true)
+        Option.none
+    }
+    pub fn integer(self: Self, item: Item) -> Option<Span> {
+        early item.tag != Tag.integer.raw() => Option.none
+        const length = item.body.size()
+        early length == 0 => Option.none
+        const first = self.data[item.body.start]
+        early (first & high) != 0 => Option.none
+        early length == 1 => Option.some(item.body)
+        const second = self.data[item.body.start + 1]
+        early first == 0 && (second & high) == 0 => Option.none
+        early first == 0 => Option.some(Span { start: item.body.start + 1, end: item.body.end })
+        Option.some(item.body)
+    }
+    pub fn small(self: Self, item: Item) -> Option<u64> {
+        const span = self.integer(item)?
+        const length = span.size()
+        early length > shift => Option.none
+        let value: u64 = 0
+        for index in 0..length {
+            value = (value << shift.as<u64>()) | self.data[span.start + index].into<u64>()
+        }
+        Option.some(value)
+    }
+    pub fn bits(self: Self, item: Item) -> Option<Bits> {
+        early item.tag != Tag.bits.raw() => Option.none
+        const length = item.body.size()
+        early length == 0 => Option.none
+        const spare = self.data[item.body.start]
+        early spare >= shift.as<u8>() => Option.none
+        const payload = Span { start: item.body.start + 1, end: item.body.end }
+        early payload.size() == 0 && spare != 0 => Option.none
+        early payload.size() == 0 => Option.some(Bits { spare, body: payload })
+        const last = self.data[payload.end - 1]
+        const one: u16 = 1
+        const trail: u8 = ((one << spare.into<u16>()) - one).as<u8>()
+        early (last & trail) != 0 => Option.none
+        Option.some(Bits { spare, body: payload })
+    }
+    pub fn zero(self: Self, item: Item) -> Option<Span> {
+        const value = self.bits(item)?
+        early value.spare != 0 => Option.none
+        Option.some(value.body)
+    }
+    pub fn object(self: Self, item: Item) -> Option<Span> {
+        early item.tag != Tag.object.raw() => Option.none
+        const length = item.body.size()
+        early length == 0 => Option.none
+        early (self.data[item.body.end - 1] & high) != 0 => Option.none
+        let fresh = true
+        for index in 1..length {
+            const byte = self.data[item.body.start + index]
+            early fresh && byte == high => Option.none
+            fresh = (byte & high) == 0
+        }
+        Option.some(item.body)
+    }
+}

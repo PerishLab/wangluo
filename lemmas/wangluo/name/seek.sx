@@ -1,4 +1,4 @@
-import wangluo.{answer, book, head, host, label, query, reply, text}
+import wangluo.name.{answer, book, head, host, label, query, reply, text}
 
 pub enum Step {
     found

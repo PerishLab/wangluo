@@ -1,4 +1,5 @@
-import wangluo.{endpoint, label, text}
+import wangluo.endpoint
+import wangluo.name.{label, text}
 
 pub struct Row {
     pub host: text.Host

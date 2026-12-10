@@ -1,4 +1,5 @@
-import wangluo.{endpoint, head, label, query, reply, text}
+import wangluo.endpoint
+import wangluo.name.{head, label, query, reply, text}
 
 pub view Hunt {
     pub bytes: &[u8]
