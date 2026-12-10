@@ -1,0 +1,293 @@
+import wangluo.{answer, book, head, host, label, query, reply, text}
+
+pub enum Step {
+    found
+    ask
+    retry
+    follow
+    done
+    fail
+    ignore
+}
+
+Step : Copy {}
+
+pub enum Cause {
+    none
+    mismatch
+    cycle
+    depth
+    refuse
+    empty
+}
+
+Cause : Copy {}
+
+pub const chain: usize = 8
+pub const space: usize = (chain + 2) * (label.limit + 1)
+
+pub struct Route {
+    pub depth: usize
+    pub next: usize
+    pub peer: usize
+    pub round: u8
+    pub stream: u8
+}
+
+pub view Engine {
+    pub table: host.Table
+    pub book: book.Book
+    pub tag: u16
+    pub want: query.Kind
+    pub step: Step
+    pub cause: Cause
+}
+
+Engine : Copy {}
+
+pub view Store {
+    pub name: &var [u8]
+    pub trail: &var [u8]
+    pub used: usize
+    pub tail: usize
+    pub slot: &var [u8]
+    pub route: Route
+}
+
+fn dots(name: &[u8]) -> usize {
+    let count: usize = 0
+    for index in 0..name.len() {
+        early name[index] != text.Mark.dot.raw() => continue
+        count += 1
+    }
+    count
+}
+
+fn family(kind: query.Kind) -> text.Family {
+    early kind == query.Kind.six => text.Family.six
+    text.Family.four
+}
+
+Store : Self {
+    pub fn host(self: &Self) -> Option<text.Host> {
+        answer.load(self.slot)
+    }
+    fn adopt(self: &var Self, name: &[u8]) -> bool {
+        early self.route.depth >= chain => false
+        early !self.put(name) || self.seen() || !self.note() => false
+        self.route.depth += 1
+        true
+    }
+    fn seen(self: &Self) -> bool {
+        const name = &self.name[..self.used]
+        let at: usize = self.trail[0].into<usize>() + 1
+        loop {
+            early at >= self.tail => break false
+            const size = self.trail[at].into<usize>()
+            early label.equal(&self.trail[at + 1..at + 1 + size], name) => break true
+            at += 1 + size
+        }
+    }
+    fn note(self: &var Self) -> bool {
+        early self.used > label.limit || self.tail >= self.trail.len() => false
+        early self.used + 1 > self.trail.len() - self.tail => false
+        self.trail[self.tail] = self.used.as<u8>()
+        (&var self.trail[self.tail + 1..self.tail + 1 + self.used]).copy(&self.name[..self.used])
+        self.tail += 1 + self.used
+        true
+    }
+    fn put(self: &var Self, name: &[u8]) -> bool {
+        early name.len() > self.name.len() || !label.valid(name) => false
+        (&var self.name[..name.len()]).copy(name)
+        self.used = name.len()
+        true
+    }
+    fn zone(self: &var Self, book: book.Book, index: usize) -> bool {
+        const zone = book.search[index]
+        early zone.end > book.source.len() || zone.start >= zone.end => false
+        const suffix = &book.source[zone.start..zone.end]
+        early self.used >= self.name.len() || suffix.len() > self.name.len() - self.used - 1 => false
+        self.name[self.used] = text.Mark.dot.raw()
+        (&var self.name[self.used + 1..self.used + 1 + suffix.len()]).copy(suffix)
+        self.used += 1 + suffix.len()
+        label.valid(&self.name[..self.used])
+    }
+    fn candidate(self: &var Self, book: book.Book) -> bool {
+        const size = self.trail[0].into<usize>()
+        early size > self.name.len() => false
+        for spot in 0..size {
+            self.name[spot] = self.trail[spot + 1]
+        }
+        self.used = size
+        const index = self.route.next
+        early self.name[size - 1] == text.Mark.dot.raw() => index == 0
+        const first = dots(&self.name[..size]) >= book.dots.into<usize>()
+        early first && index == 0 => true
+        early !first && index == book.search.len() => true
+        early first => self.zone(book, index - 1)
+        self.zone(book, index)
+    }
+}
+
+Engine : Self {
+    fn fail(self: &var Self, cause: Cause) -> Step {
+        self.cause = cause
+        self.step = Step.fail
+        Step.fail
+    }
+    fn save(self: &var Self, store: &var Store, item: text.Host, step: Step) -> Step {
+        early !answer.save(item, store.slot) => self.fail(Cause.refuse)
+        self.step = step
+        step
+    }
+    fn candidate(self: &var Self, store: &var Store) -> Step {
+        store.route.peer = 0
+        store.route.round = 0
+        store.route.depth = 0
+        store.route.stream = 0
+        store.tail = store.trail[0].into<usize>() + 1
+        const peers = self.book.peers.len()
+        const searches = self.book.search.len()
+        early peers == 0 => self.fail(Cause.empty)
+        loop {
+            early store.route.next > searches => self.fail(Cause.empty)
+            early store.candidate(self.book) => break
+            store.route.next += 1
+        }
+        early !store.note() => self.fail(Cause.refuse)
+        self.step = Step.ask
+        Step.ask
+    }
+    fn begin(self: &var Self, store: &var Store) -> Step {
+        early !store.note() => self.fail(Cause.refuse)
+        self.candidate(store)
+    }
+    pub fn start(self: &var Self, store: &var Store, name: &[u8], kind: query.Kind) -> Step {
+        self.want = kind
+        self.cause = Cause.none
+        store.route.next = 0
+        store.tail = 0
+        early name.len() == 0 || !store.put(name) => self.fail(Cause.refuse)
+        early kind == query.Kind.alias => self.begin(store)
+        early kind == query.Kind.other => self.fail(Cause.refuse)
+        const table = self.table
+        switch table.match(name, Option.some(family(kind))) {
+            Option.some(row) => self.save(store, row.host, Step.found)
+            Option.none => self.begin(store)
+        }
+    }
+    fn active(self: &Self) -> bool {
+        self.step == Step.ask || self.step == Step.retry || self.step == Step.follow
+    }
+    pub fn peer(self: &Self, store: &Store) -> Option<text.Host> {
+        early !self.active() || store.route.peer >= self.book.peers.len() => Option.none
+        Option.some(self.book.peers[store.route.peer])
+    }
+    pub fn packet(self: &Self, store: &Store, out: &var [u8]) -> Option<usize> {
+        early !self.active() => Option.none
+        const item = query.Query { tag: self.tag, kind: self.want, name: &store.name[..store.used] }
+        early store.route.stream != 0 => item.stream(out)
+        item.wire(out)
+    }
+    fn advance(self: &var Self) {
+        const last: u16 = 65535
+        early self.tag == last => self.clear()
+        self.tag += 1
+    }
+    fn clear(self: &var Self) {
+        self.tag = 0
+    }
+    fn again(self: &var Self, store: &var Store) -> Step {
+        store.route.peer = 0
+        store.route.round += 1
+        early store.route.round < self.book.tries => self.step
+        store.route.next += 1
+        self.candidate(store)
+    }
+    pub fn miss(self: &var Self, store: &var Store) -> Step {
+        early !self.active() => self.step
+        self.advance()
+        store.route.stream = 0
+        self.step = Step.ask
+        store.route.peer += 1
+        early store.route.peer < self.book.peers.len() => Step.ask
+        self.again(store)
+    }
+    fn retry(self: &var Self, store: &var Store) -> Step {
+        store.route.stream = 1
+        self.step = Step.retry
+        Step.retry
+    }
+    fn follow(self: &var Self, store: &var Store) -> Step {
+        self.advance()
+        store.route.stream = 0
+        self.step = Step.follow
+        Step.follow
+    }
+    fn broken(self: &var Self, store: &Store) -> Step {
+        early store.route.depth >= chain => self.fail(Cause.depth)
+        early store.seen() => self.fail(Cause.cycle)
+        self.fail(Cause.refuse)
+    }
+    fn scan(self: &var Self, store: &var Store, bytes: &[u8], range: answer.Range) -> Step {
+        let buffer: [u8; reply.space] = [0; reply.space]
+        let moved = false
+        loop {
+            const hunt = answer.Hunt { bytes, name: &store.name[..store.used], kind: self.want }
+            const item = hunt.find(range, &var buffer)
+            const row = switch item {
+                Option.some(record) => record
+                Option.none => break
+            }
+            early row.slot.kind != query.Kind.alias => self.save(store, answer.address(row.slot), Step.done)
+            early !store.adopt(&buffer[row.alias.start..row.alias.end]) => self.broken(store)
+            early self.want == query.Kind.alias => self.finish()
+            moved = true
+        }
+        early moved => self.follow(store)
+        self.miss(store)
+    }
+    fn finish(self: &var Self) -> Step {
+        self.step = Step.done
+        Step.done
+    }
+    fn records(self: &var Self, store: &var Store, bytes: &[u8], item: head.Head) -> Step {
+        switch reply.sections(bytes, item) {
+            Option.some(layout) => self.scan(store, bytes, answer.Range { start: layout.answers, count: item.answers.into<usize>() })
+            Option.none => self.fail(Cause.refuse)
+        }
+    }
+    fn read(self: &var Self, store: &var Store, bytes: &[u8], item: head.Head) -> Step {
+        early item.tag != self.tag => Step.ignore
+        early !item.reply() || item.opcode() != 0 || item.asks != 1 => self.fail(Cause.refuse)
+        const hunt = answer.Hunt { bytes, name: &store.name[..store.used], kind: self.want }
+        early !checked(hunt.verify()) => self.fail(Cause.refuse)
+        early item.clip() && store.route.stream == 0 => self.retry(store)
+        early item.clip() || item.code() != 0 => self.miss(store)
+        self.records(store, bytes, item)
+    }
+    fn body(self: &var Self, store: &var Store, bytes: &[u8]) -> Step {
+        switch head.scan(bytes) {
+            Option.some(item) => self.read(store, bytes, item)
+            Option.none => self.fail(Cause.refuse)
+        }
+    }
+    fn framed(self: &var Self, store: &var Store, bytes: &[u8]) -> Step {
+        switch head.inner(bytes) {
+            Option.some(body) => self.body(store, body)
+            Option.none => self.fail(Cause.refuse)
+        }
+    }
+    pub fn feed(self: &var Self, store: &var Store, bytes: &[u8]) -> Step {
+        early !self.active() => self.step
+        early store.route.stream != 0 => self.framed(store, bytes)
+        self.body(store, bytes)
+    }
+}
+
+fn checked(value: Option<bool>) -> bool {
+    switch value {
+        Option.some(ok) => ok
+        Option.none => false
+    }
+}

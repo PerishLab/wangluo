@@ -1,0 +1,46 @@
+import wangluo.{head, label}
+
+pub enum Kind: u16 {
+    four = 1
+    alias = 5
+    six = 28
+    other = 0
+}
+
+Kind : Copy {}
+
+pub enum Class: u16 {
+    site = 1
+}
+
+pub view Query {
+    pub tag: u16
+    pub kind: Kind
+    pub name: &[u8]
+}
+
+Query : Copy {}
+
+enum Cap: u16 {
+    prefix = 2
+    question = 4
+}
+
+Query : Self {
+    pub fn wire(self: Self, out: &var [u8]) -> Option<usize> {
+        early self.kind == Kind.other => Option.none
+        const header = head.Head { tag: self.tag, bits: head.Mask.desire.raw(), asks: 1, answers: 0, zone: 0, extra: 0 }
+        const start = head.write(header, out)?
+        const end = label.Name { bytes: self.name }.put(out, start)?
+        early !head.store(out, end, self.kind.raw()) => Option.none
+        early !head.store(out, end + Cap.prefix.raw().into<usize>(), Class.site.raw()) => Option.none
+        Option.some(end + Cap.question.raw().into<usize>())
+    }
+    pub fn stream(self: Self, out: &var [u8]) -> Option<usize> {
+        const prefix = Cap.prefix.raw().into<usize>()
+        early out.len() < prefix => Option.none
+        const size = self.wire(&var out[prefix..])?
+        early !head.store(out, 0, size.as<u16>()) => Option.none
+        Option.some(size + prefix)
+    }
+}

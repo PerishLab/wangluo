@@ -1,0 +1,196 @@
+import wangluo.text
+
+pub const limit: usize = 255
+
+pub enum Bound: u16 {
+    label = 63
+    hops = 10
+}
+
+pub struct Span {
+    pub start: usize
+    pub end: usize
+    pub rest: usize
+}
+
+Span : Copy {}
+
+pub view Sink {
+    pub bytes: &var [u8]
+    pub at: usize
+}
+
+enum Mark: u8 {
+    pointer = 192
+    mask = 63
+    dot = 46
+}
+
+struct Walk {
+    at: usize
+    hops: usize
+    rest: usize
+    jump: bool
+    fence: usize
+    start: usize
+}
+
+fn fits(total: usize, at: usize, need: usize) -> bool {
+    early at > total => false
+    need <= total - at
+}
+
+fn cap(bound: Bound) -> usize {
+    bound.raw().into<usize>()
+}
+
+fn finish(walk: Walk) -> usize {
+    early walk.jump => walk.rest
+    walk.at + 1
+}
+
+Sink : Self {
+    fn emit(self: &var Self, byte: u8) -> bool {
+        early self.at >= self.bytes.len() => false
+        self.bytes[self.at] = byte
+        self.at += 1
+        true
+    }
+    fn copy(self: &var Self, bytes: &[u8], start: usize, size: usize) -> bool {
+        early !fits(bytes.len(), start, size) => false
+        early self.at >= self.bytes.len() || size > self.bytes.len() - self.at => false
+        for index in 0..size {
+            const byte = bytes[start + index]
+            early byte == Mark.dot.raw() => false
+            self.bytes[self.at + index] = text.fold(byte)
+        }
+        self.at += size
+        true
+    }
+    pub fn take(self: &var Self, bytes: &[u8], at: usize) -> Option<Span> {
+        early at >= bytes.len() => Option.none
+        const start = self.at
+        let walk = Walk { at, hops: 0, rest: at, jump: false, fence: bytes.len(), start }
+        loop {
+            const more = walk.step(bytes, self)?
+            early !more => break
+        }
+        early self.at == start && !self.emit(Mark.dot.raw()) => Option.none
+        Option.some(Span { start, end: self.at, rest: finish(walk) })
+    }
+}
+
+Walk : Self {
+    fn mark(self: &var Self, at: usize) {
+        early self.jump
+        self.rest = at
+        self.jump = true
+    }
+    fn pointer(self: &var Self, bytes: &[u8]) -> bool {
+        early !fits(self.fence, self.at, 2) => false
+        const high = bytes[self.at] & Mark.mask.raw()
+        const low = bytes[self.at + 1]
+        const offset = (high.into<usize>() << 8) | low.into<usize>()
+        early offset >= self.at => false
+        early self.hops >= cap(Bound.hops) => false
+        self.mark(self.at + 2)
+        self.fence = self.at
+        self.at = offset
+        self.hops += 1
+        true
+    }
+    fn label(self: &var Self, bytes: &[u8], sink: &var Sink) -> Option<bool> {
+        early !fits(self.fence, self.at, 1) => Option.none
+        const size = bytes[self.at].into<usize>()
+        early size == 0 => Option.some(false)
+        early size > cap(Bound.label) => Option.none
+        early !fits(self.fence, self.at + 1, size) => Option.none
+        early sink.at != self.start && !sink.emit(Mark.dot.raw()) => Option.none
+        early !sink.copy(bytes, self.at + 1, size) => Option.none
+        early sink.at - self.start > limit - 2 => Option.none
+        self.at += 1 + size
+        Option.some(true)
+    }
+    fn jump(self: &var Self, bytes: &[u8]) -> Option<bool> {
+        early !self.pointer(bytes) => Option.none
+        Option.some(true)
+    }
+    fn step(self: &var Self, bytes: &[u8], sink: &var Sink) -> Option<bool> {
+        early !fits(self.fence, self.at, 1) => Option.none
+        const byte = bytes[self.at]
+        const code = byte & Mark.pointer.raw()
+        early code == Mark.pointer.raw() => self.jump(bytes)
+        early code != 0 => Option.none
+        self.label(bytes, sink)
+    }
+}
+
+pub fn skip(bytes: &[u8], at: usize) -> Option<usize> {
+    let store: [u8; limit] = [0; limit]
+    let sink = Sink { bytes: &var store, at: 0 }
+    const span = sink.take(bytes, at)?
+    Option.some(span.rest)
+}
+
+pub view Name {
+    pub bytes: &[u8]
+}
+
+Name : Copy {}
+
+Name : Self {
+    fn piece(self: Self, start: usize) -> usize {
+        let at = start
+        loop {
+            early at >= self.bytes.len() || self.bytes[at] == Mark.dot.raw() => break
+            at += 1
+        }
+        at
+    }
+    fn root(self: Self, out: &var [u8], at: usize) -> Option<usize> {
+        early at >= out.len() || self.bytes.len() > out.len() => Option.none
+        out[at] = 0
+        Option.some(at + 1)
+    }
+    pub fn put(self: Self, out: &var [u8], at: usize) -> Option<usize> {
+        early at >= out.len() => Option.none
+        early self.bytes.len() == 0 || self.bytes == "." => self.root(out, at)
+        let cursor = at
+        let start: usize = 0
+        loop {
+            const end = self.piece(start)
+            const size = end - start
+            early size == 0 => Option.none
+            early size > cap(Bound.label) => Option.none
+            early cursor >= out.len() || size + 1 > out.len() - cursor => Option.none
+            out[cursor] = size.as<u8>()
+            for index in 0..size {
+                out[cursor + 1 + index] = self.bytes[start + index]
+            }
+            cursor += 1 + size
+            early end >= self.bytes.len() => break
+            start = end + 1
+            early start >= self.bytes.len() => break
+        }
+        early cursor >= out.len() => Option.none
+        early cursor - at + 1 > limit => Option.none
+        out[cursor] = 0
+        Option.some(cursor + 1)
+    }
+}
+
+pub fn valid(bytes: &[u8]) -> bool {
+    let store: [u8; limit] = [0; limit]
+    const name = Name { bytes }
+    switch name.put(&var store, 0) {
+        Option.some(end) => end > 0
+        Option.none => false
+    }
+}
+
+pub fn equal(left: &[u8], right: &[u8]) -> bool {
+    early right.len() <= 1 => text.equal(left, right)
+    const last = right.len() - 1
+    early right[last] == Mark.dot.raw() => text.equal(left, &right[..last])
+    text.equal(left, right)
+}

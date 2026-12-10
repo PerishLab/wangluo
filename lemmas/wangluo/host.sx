@@ -1,0 +1,126 @@
+import wangluo.{endpoint, label, text}
+
+pub struct Row {
+    pub host: text.Host
+    pub start: usize
+    pub end: usize
+}
+
+Row : Copy {}
+
+pub view Table {
+    pub source: &[u8]
+    pub rows: &[Row]
+}
+
+Table : Copy {}
+
+struct Cursor {
+    at: usize
+    count: usize
+}
+
+Cursor : Self {
+    fn skip(self: &var Self, source: &[u8]) {
+        loop {
+            early self.at >= source.len() => break
+            const byte = source[self.at]
+            early byte != text.Mark.space.raw() && byte != text.Mark.pad.raw() => break
+            self.at += 1
+        }
+    }
+    fn wrap(self: &var Self, source: &[u8]) {
+        early self.at >= source.len()
+        const feed = source[self.at] == text.Mark.feed.raw()
+        const line = source[self.at] == text.Mark.line.raw()
+        early !feed && !line
+        self.at += 1
+        early !feed || self.at >= source.len() || source[self.at] != text.Mark.line.raw()
+        self.at += 1
+    }
+    fn rest(self: &var Self, source: &[u8]) {
+        loop {
+            early self.at >= source.len() || source[self.at] == text.Mark.line.raw() || source[self.at] == text.Mark.feed.raw() => break
+            self.at += 1
+        }
+        self.wrap(source)
+    }
+    fn token(self: &var Self, source: &[u8]) -> usize {
+        const start = self.at
+        loop {
+            early self.at >= source.len() || text.edge(source[self.at]) => break
+            self.at += 1
+        }
+        self.at - start
+    }
+    fn store(self: &var Self, source: &[u8], rows: &var [Row], item: text.Host) {
+        loop {
+            self.skip(source)
+            early self.at >= source.len() || text.edge(source[self.at]) => break
+            const start = self.at
+            const size = self.token(source)
+            early size == 0 => break
+            early self.count >= rows.len() => break
+            early !label.valid(&source[start..start + size]) => continue
+            rows[self.count] = Row { host: item, start, end: start + size }
+            self.count += 1
+        }
+        self.rest(source)
+    }
+    fn line(self: &var Self, source: &[u8], rows: &var [Row]) {
+        self.skip(source)
+        early self.at >= source.len() => self.rest(source)
+        early source[self.at] == text.Mark.hash.raw() => self.rest(source)
+        early source[self.at] == text.Mark.line.raw() || source[self.at] == text.Mark.feed.raw() => self.wrap(source)
+        const start = self.at
+        const size = self.token(source)
+        early size == 0 => self.rest(source)
+        const host = text.Source { bytes: &source[start..start + size] }.host()
+        switch host {
+            Option.some(item) => self.store(source, rows, item)
+            Option.none => self.rest(source)
+        }
+    }
+}
+
+pub fn parse(source: &[u8], rows: &var [Row]) -> Table {
+    let cursor = Cursor { at: 0, count: 0 }
+    loop {
+        early cursor.at >= source.len() => break
+        const prior = cursor.at
+        cursor.line(source, rows)
+        early cursor.at > prior => continue
+        cursor.at += 1
+    }
+    Table { source, rows: &rows[..cursor.count] }
+}
+
+Table : Self {
+    pub fn find(self: Self, name: &[u8]) -> Option<Row> {
+        self.match(name, Option.none)
+    }
+    pub fn match(self: Self, name: &[u8], family: Option<text.Family>) -> Option<Row> {
+        for index in 0..self.rows.len() {
+            const row = self.rows[index]
+            early !text.accept(row.host.family, family) => continue
+            early text.equal(&self.source[row.start..row.end], name) => Option.some(row)
+        }
+        Option.none
+    }
+    pub fn owner(self: Self, four: endpoint.Four) -> Option<Row> {
+        for index in 0..self.rows.len() {
+            const row = self.rows[index]
+            early row.host.family != text.Family.four => continue
+            early text.same(row.host.four, four) => Option.some(row)
+        }
+        Option.none
+    }
+    pub fn home(self: Self, six: endpoint.Six) -> Option<Row> {
+        for index in 0..self.rows.len() {
+            const row = self.rows[index]
+            early row.host.family != text.Family.six => continue
+            early text.alike(row.host.six, six) => Option.some(row)
+        }
+        Option.none
+    }
+}
