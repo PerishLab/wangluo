@@ -5,3 +5,7 @@ scope = "perish"
 name = "wangluo"
 version = "0.1.0"
 channel = "stable"
+
+[dependencies]
+wenzi = { scope = "perish", name = "wenzi", version = "0.1.0", channel = "stable" }
+enigma = { scope = "perish", name = "enigma", version = "0.1.0", channel = "stable" }

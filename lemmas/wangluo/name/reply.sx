@@ -1,4 +1,5 @@
-import wangluo.{endpoint, head, label, query}
+import wangluo.endpoint
+import wangluo.name.{head, label, query}
 
 pub struct Slot {
     pub kind: query.Kind

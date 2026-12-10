@@ -1,0 +1,289 @@
+import wangluo.trust.{clock, extend, frame, scheme}
+
+const third: u8 = 2
+const bound: usize = 20
+const width: usize = 32
+const point: usize = 65
+const floor: usize = 256
+const limit: usize = 512
+
+pub struct Key {
+    pub kind: u8
+    pub body: frame.Span
+    pub extra: frame.Span
+}
+
+Key : Copy {}
+
+pub struct Window {
+    pub start: i64
+    pub end: i64
+}
+
+Window : Copy {}
+
+pub struct Identity {
+    pub number: frame.Span
+    pub parent: frame.Span
+    pub owner: frame.Span
+    pub window: Window
+    pub key: Key
+}
+
+Identity : Copy {}
+
+pub struct Proof {
+    pub scheme: u8
+    pub body: frame.Span
+    pub code: frame.Span
+}
+
+Proof : Copy {}
+
+pub struct Paper {
+    pub version: u8
+    pub identity: Identity
+    pub proof: Proof
+    pub detail: extend.Summary
+}
+
+Paper : Copy {}
+
+pub struct Outcome {
+    pub state: u8
+    pub paper: Paper
+}
+
+Outcome : Copy {}
+
+view Parser {
+    source: frame.Source
+}
+
+Parser : Copy {}
+
+fn fail(state: u8) -> Outcome {
+    const zero = frame.Span { start: 0, end: 0 }
+    const key = Key { kind: 0, body: zero, extra: zero }
+    const window = Window { start: 0, end: 0 }
+    const identity = Identity { number: zero, parent: zero, owner: zero, window, key }
+    const proof = Proof { scheme: 0, body: zero, code: zero }
+    const detail = extend.Summary { flags: 0, scope: 0, limit: 0, names: zero }
+    const paper = Paper { version: 0, identity, proof, detail }
+    Outcome { state, paper }
+}
+
+fn children(reader: &var frame.Reader) -> bool {
+    loop {
+        early reader.done() => break true
+        const item = switch reader.next() {
+            Option.some(found) => found
+            Option.none => break false
+        }
+        early item.tag == 0 => break false
+    }
+}
+
+fn value(item: frame.Item, data: &[u8]) -> bool {
+    const nested: u8 = 0x20
+    early (item.tag & nested) == 0 => true
+    let reader = frame.Reader.range(data, item.body)
+    children(&var reader)
+}
+
+fn skip(version: u8, tag: u8, reader: &var frame.Reader) -> bool {
+    const peek = switch reader.peek() {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early peek != tag => true
+    early version == 0 => false
+    switch reader.next() {
+        Option.some(item) => item.tag == tag
+        Option.none => false
+    }
+}
+
+Parser : Self {
+    fn pair(self: Self, item: frame.Item) -> Option<bool> {
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(self.source.data, item.body)
+        const first = reader.expect(frame.Tag.object.raw())?
+        const code = self.source.object(first)?
+        early code.size() == 0 => Option.none
+        const entry = reader.next()?
+        early !reader.done() => Option.none
+        Option.some(value(entry, self.source.data))
+    }
+    fn member(self: Self, item: frame.Item) -> bool {
+        switch self.pair(item) {
+            Option.some(ok) => ok
+            Option.none => false
+        }
+    }
+    fn group(self: Self, item: frame.Item) -> bool {
+        let reader = frame.Reader.range(self.source.data, item.body)
+        early reader.done() => false
+        let last = frame.Span { start: 0, end: 0 }
+        loop {
+            early reader.done() => break true
+            const part = switch reader.expect(frame.Tag.sequence.raw()) {
+                Option.some(found) => found
+                Option.none => break false
+            }
+            early !self.member(part) => break false
+            early last.size() > 0 && !self.source.less(last, part.total) => break false
+            last = part.total
+        }
+    }
+    fn name(self: Self, item: frame.Item, allow: bool) -> bool {
+        let reader = frame.Reader.range(self.source.data, item.body)
+        early reader.done() => allow
+        loop {
+            early reader.done() => break true
+            const part = switch reader.expect(frame.Tag.set.raw()) {
+                Option.some(found) => found
+                Option.none => break false
+            }
+            early !self.group(part) => break false
+        }
+    }
+    fn version(self: Self, reader: &var frame.Reader) -> Option<u8> {
+        const peek = reader.peek()?
+        early peek != frame.Tag.zero.raw() => Option.some(0)
+        const wrap = reader.expect(frame.Tag.zero.raw())?
+        let inner = reader.child(wrap)
+        const item = inner.expect(frame.Tag.integer.raw())?
+        early !inner.done() => Option.none
+        const found = self.source.small(item)?
+        early found == 0 || found > third.into<u64>() => Option.none
+        Option.some(found.as<u8>())
+    }
+    fn window(self: Self, item: frame.Item) -> Option<Window> {
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(self.source.data, item.body)
+        const first = reader.next()?
+        const next = reader.next()?
+        early !reader.done() => Option.none
+        const start = clock.parse(self.source.data, first)?
+        const end = clock.parse(self.source.data, next)?
+        early start > end => Option.none
+        Option.some(Window { start, end })
+    }
+    fn factor(self: Self, span: frame.Span) -> Option<Key> {
+        let outer = frame.Reader.range(self.source.data, span)
+        const list = outer.expect(frame.Tag.sequence.raw())?
+        early !outer.done() => Option.none
+        let reader = outer.child(list)
+        const first = reader.expect(frame.Tag.integer.raw())?
+        const next = reader.expect(frame.Tag.integer.raw())?
+        early !reader.done() => Option.none
+        const modulus = self.source.integer(first)?
+        const exponent = self.source.integer(next)?
+        const length = modulus.size()
+        const scale = exponent.size()
+        early length < floor || length > limit => Option.none
+        early self.source.data[modulus.start] == 0 => Option.none
+        early (self.source.data[modulus.end - 1] & 1) == 0 => Option.none
+        early scale == 0 || scale > length => Option.none
+        early (self.source.data[exponent.end - 1] & 1) == 0 => Option.none
+        const base: u8 = 3
+        early scale == 1 && self.source.data[exponent.start] < base => Option.none
+        Option.some(Key { kind: scheme.Public.factor.raw(), body: modulus, extra: exponent })
+    }
+    fn key(self: Self, item: frame.Item) -> Option<Key> {
+        const mark: u8 = 0x04
+        const zero = frame.Span { start: 0, end: 0 }
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(self.source.data, item.body)
+        const mode = reader.expect(frame.Tag.sequence.raw())?
+        const bits = reader.expect(frame.Tag.bits.raw())?
+        early !reader.done() => Option.none
+        const scanner = scheme.Scanner { source: self.source }
+        const kind = scanner.public(mode)?
+        const body = self.source.zero(bits)?
+        early kind == scheme.Public.twist.raw() && body.size() == width => Option.some(Key { kind, body, extra: zero })
+        early kind == scheme.Public.prime.raw() && body.size() == point && self.source.data[body.start] == mark => Option.some(Key { kind, body, extra: zero })
+        early kind == scheme.Public.factor.raw() => self.factor(body)
+        Option.none
+    }
+    fn tail(self: Self, reader: &var frame.Reader, version: u8) -> extend.Outcome {
+        const zero = frame.Span { start: 0, end: 0 }
+        const empty = extend.Summary { flags: 0, scope: 0, limit: 0, names: zero }
+        early !skip(version, frame.Tag.origin.raw(), reader) => extend.Outcome { state: extend.Status.format.raw(), summary: empty }
+        early !skip(version, frame.Tag.host.raw(), reader) => extend.Outcome { state: extend.Status.format.raw(), summary: empty }
+        early reader.done() => extend.Outcome { state: extend.Status.valid.raw(), summary: empty }
+        early version != third => extend.Outcome { state: extend.Status.format.raw(), summary: empty }
+        const wrap = switch reader.expect(frame.Tag.three.raw()) {
+            Option.some(found) => found
+            Option.none => frame.Item { tag: 0, total: zero, body: zero }
+        }
+        early wrap.tag == 0 || !reader.done() => extend.Outcome { state: extend.Status.format.raw(), summary: empty }
+        extend.parse(self.source.data, wrap)
+    }
+    fn core(self: Self, reader: &var frame.Reader, outer: frame.Item) -> Option<Identity> {
+        const number = reader.expect(frame.Tag.integer.raw())?
+        const digits = self.source.integer(number)?
+        early digits.size() == 0 || digits.size() > bound => Option.none
+        const mode = reader.expect(frame.Tag.sequence.raw())?
+        early !frame.same(self.source.data, mode.total, self.source.data, outer.total) => Option.none
+        const origin = reader.expect(frame.Tag.sequence.raw())?
+        early !self.name(origin, false) => Option.none
+        const dates = reader.expect(frame.Tag.sequence.raw())?
+        const window = self.window(dates)?
+        const target = reader.expect(frame.Tag.sequence.raw())?
+        early !self.name(target, true) => Option.none
+        const info = reader.expect(frame.Tag.sequence.raw())?
+        const key = self.key(info)?
+        Option.some(Identity { number: digits, parent: origin.total, owner: target.total, window, key })
+    }
+    fn body(self: Self, entry: frame.Item, outer: frame.Item, code: frame.Span) -> Outcome {
+        const scanner = scheme.Scanner { source: self.source }
+        const kind = switch scanner.signature(outer) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early kind == 0 => fail(extend.Status.format.raw())
+        let reader = frame.Reader.range(self.source.data, entry.body)
+        const level = switch self.version(&var reader) {
+            Option.some(found) => found
+            Option.none => 255
+        }
+        early level > third => fail(extend.Status.format.raw())
+        const zero = frame.Span { start: 0, end: 0 }
+        const empty = Identity { number: zero, parent: zero, owner: zero, window: Window { start: 1, end: 0 }, key: Key { kind: 0, body: zero, extra: zero } }
+        const identity = switch self.core(&var reader, outer) {
+            Option.some(found) => found
+            Option.none => empty
+        }
+        early identity.key.kind == 0 => fail(extend.Status.format.raw())
+        const extra = self.tail(&var reader, level)
+        early extra.state != extend.Status.valid.raw() => fail(extra.state)
+        const proof = Proof { scheme: kind, body: entry.total, code }
+        const paper = Paper { version: level, identity, proof, detail: extra.summary }
+        Outcome { state: extend.Status.valid.raw(), paper }
+    }
+}
+
+fn outer(data: &[u8]) -> Option<Outcome> {
+    let reader = frame.Reader.from(data)
+    const root = reader.expect(frame.Tag.sequence.raw())?
+    early !reader.done() => Option.none
+    let inner = reader.child(root)
+    const entry = inner.expect(frame.Tag.sequence.raw())?
+    const mode = inner.expect(frame.Tag.sequence.raw())?
+    const bits = inner.expect(frame.Tag.bits.raw())?
+    early !inner.done() => Option.none
+    const source = frame.Source { data }
+    const code = source.zero(bits)?
+    early code.size() == 0 => Option.none
+    const parser = Parser { source }
+    Option.some(parser.body(entry, mode, code))
+}
+
+pub fn parse(data: &[u8]) -> Outcome {
+    switch outer(data) {
+        Option.some(found) => found
+        Option.none => fail(extend.Status.format.raw())
+    }
+}

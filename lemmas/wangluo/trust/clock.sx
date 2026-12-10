@@ -1,0 +1,160 @@
+import wangluo.trust.frame
+
+const short: usize = 13
+const wide: usize = 15
+const ceiling: u64 = 0x7fffffffffffffff
+
+enum Mark: u8 {
+    zero = 48
+    nine = 57
+    tail = 90
+}
+
+enum Scale: u32 {
+    base = 10
+    pivot = 50
+    ratio = 100
+    prior = 1900
+    next = 2000
+    cycle = 400
+    quarter = 4
+    months = 12
+    hours = 24
+    minutes = 60
+}
+
+enum Epoch: i64 {
+    day = 86400
+    hour = 3600
+    minute = 60
+    cycle = 400
+    span = 146097
+    offset = 719468
+    year = 365
+    quarter = 4
+    ratio = 100
+    rate = 153
+    bias = 2
+    step = 5
+}
+
+struct Date {
+    year: u32
+    month: u32
+    day: u32
+    hour: u32
+    minute: u32
+    unit: u32
+}
+
+Date : Copy {}
+
+view Text {
+    data: &[u8]
+}
+
+Text : Copy {}
+
+fn digit(byte: u8) -> Option<u32> {
+    early byte < Mark.zero.raw() || byte > Mark.nine.raw() => Option.none
+    Option.some((byte - Mark.zero.raw()).into<u32>())
+}
+
+Text : Self {
+    fn pair(self: Self, at: usize) -> Option<u32> {
+        const first = digit(self.data[at])?
+        const second = digit(self.data[at + 1])?
+        Option.some(first * Scale.base.raw() + second)
+    }
+    fn four(self: Self, at: usize) -> Option<u32> {
+        const head = self.pair(at)?
+        const tail = self.pair(at + 2)?
+        Option.some(head * Scale.ratio.raw() + tail)
+    }
+    fn read(self: Self, at: usize, value: u32) -> Option<i64> {
+        const month = self.pair(at)?
+        const date = self.pair(at + 2)?
+        const clock = self.pair(at + 4)?
+        const slice = self.pair(at + 6)?
+        const unit = self.pair(at + 8)?
+        convert(Date { year: value, month, day: date, hour: clock, minute: slice, unit })
+    }
+    fn compact(self: Self, span: frame.Span) -> Option<i64> {
+        early span.size() != short => Option.none
+        early self.data[span.end - 1] != Mark.tail.raw() => Option.none
+        const raw = self.pair(span.start)?
+        self.read(span.start + 2, expand(raw))
+    }
+    fn extended(self: Self, span: frame.Span) -> Option<i64> {
+        early span.size() != wide => Option.none
+        early self.data[span.end - 1] != Mark.tail.raw() => Option.none
+        const value = self.four(span.start)?
+        self.read(span.start + 4, value)
+    }
+}
+
+fn extra(value: u32) -> bool {
+    early value % Scale.cycle.raw() == 0 => true
+    early value % Scale.ratio.raw() == 0 => false
+    value % Scale.quarter.raw() == 0
+}
+
+fn length(value: u32, month: u32) -> u32 {
+    const table: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    const peak: u32 = 29
+    early month == 2 && extra(value) => peak
+    table[month.as<usize>() - 1]
+}
+
+fn valid(date: Date) -> bool {
+    early date.month == 0 || date.month > Scale.months.raw() => false
+    early date.day == 0 || date.day > length(date.year, date.month) => false
+    early date.hour >= Scale.hours.raw() => false
+    date.minute < Scale.minutes.raw() && date.unit < Scale.minutes.raw()
+}
+
+fn adjust(month: u32) -> i64 {
+    early month <= 2 => 1
+    0
+}
+
+fn shift(month: u32) -> i64 {
+    const down: i64 = 3
+    const wrap: i64 = 9
+    early month > 2 => month.into<i64>() - down
+    month.into<i64>() + wrap
+}
+
+fn days(date: Date) -> i64 {
+    const moved = date.year.into<i64>() - adjust(date.month)
+    const zone = moved / Epoch.cycle.raw()
+    const index = moved - zone * Epoch.cycle.raw()
+    const rank = (Epoch.rate.raw() * shift(date.month) + Epoch.bias.raw()) / Epoch.step.raw() + date.day.into<i64>() - 1
+    const within = index * Epoch.year.raw() + index / Epoch.quarter.raw() - index / Epoch.ratio.raw() + rank
+    zone * Epoch.span.raw() + within - Epoch.offset.raw()
+}
+
+fn convert(date: Date) -> Option<i64> {
+    early !valid(date) => Option.none
+    const total = days(date) * Epoch.day.raw()
+    const clock = date.hour.into<i64>() * Epoch.hour.raw() + date.minute.into<i64>() * Epoch.minute.raw() + date.unit.into<i64>()
+    Option.some(total + clock)
+}
+
+fn expand(raw: u32) -> u32 {
+    early raw >= Scale.pivot.raw() => Scale.prior.raw() + raw
+    Scale.next.raw() + raw
+}
+
+pub fn parse(data: &[u8], item: frame.Item) -> Option<i64> {
+    const text = Text { data }
+    early item.tag == frame.Tag.short.raw() => text.compact(item.body)
+    early item.tag == frame.Tag.wide.raw() => text.extended(item.body)
+    Option.none
+}
+
+pub fn active(start: i64, end: i64, now: u64) -> bool {
+    early start > end || now > ceiling => false
+    const point = now.as<i64>()
+    point >= start && point <= end
+}

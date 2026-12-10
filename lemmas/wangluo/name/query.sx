@@ -1,4 +1,4 @@
-import wangluo.{head, label}
+import wangluo.name.{head, label}
 
 pub enum Kind: u16 {
     four = 1

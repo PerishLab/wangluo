@@ -1,4 +1,4 @@
-import wangluo.text
+import wangluo.name.text
 
 pub struct Span {
     pub start: usize

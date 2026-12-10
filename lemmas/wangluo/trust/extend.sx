@@ -1,0 +1,264 @@
+import wangluo.trust.{frame, scheme}
+
+pub enum Status: u8 {
+    valid = 0
+    format = 1
+    strict = 2
+}
+
+Status : Copy {}
+
+pub enum Flag: u16 {
+    core = 1
+    parent = 2
+    limit = 4
+    scope = 8
+    role = 16
+    server = 32
+    names = 64
+}
+
+Flag : Copy {}
+
+pub enum Scope: u16 {
+    sign = 1
+    issue = 32
+}
+
+Scope : Copy {}
+
+const capacity: usize = 32
+const top: u64 = 255
+const width: usize = 8
+const bit: u8 = 0x80
+const bits: usize = 9
+
+pub struct Summary {
+    pub flags: u16
+    pub scope: u16
+    pub limit: u8
+    pub names: frame.Span
+}
+
+Summary : Copy {}
+
+pub struct Outcome {
+    pub state: u8
+    pub summary: Summary
+}
+
+Outcome : Copy {}
+
+struct State {
+    flags: u16
+    scope: u16
+    limit: u8
+    start: usize
+    end: usize
+}
+
+view Slice {
+    source: frame.Source
+    span: frame.Span
+}
+
+Slice : Copy {}
+
+Summary : Self {
+    pub fn has(self: Self, flag: Flag) -> bool {
+        (self.flags & flag.raw()) != 0
+    }
+    pub fn uses(self: Self, flag: Scope) -> bool {
+        (self.scope & flag.raw()) != 0
+    }
+}
+
+fn fail(state: u8) -> Outcome {
+    const zero = frame.Span { start: 0, end: 0 }
+    const summary = Summary { flags: 0, scope: 0, limit: 0, names: zero }
+    Outcome { state, summary }
+}
+
+fn seen(data: &[u8], list: &[frame.Span; 32], count: usize, code: frame.Span) -> bool {
+    for index in 0..count {
+        early frame.same(data, list[index], data, code) => true
+    }
+    false
+}
+
+fn mask(data: &[u8], value: frame.Bits) -> Option<u16> {
+    const length = value.body.size()
+    early length == 0 || length > 2 => Option.none
+    const total = length * width - value.spare.into<usize>()
+    early total == 0 || total > bits => Option.none
+    let out: u16 = 0
+    const one: u16 = 1
+    for index in 0..total {
+        const byte = data[value.body.start + index / width]
+        const shift = (index % width).as<u8>()
+        early (byte & (bit >> shift)) == 0 => continue
+        out = out | (one << index.as<u16>())
+    }
+    early out == 0 => Option.none
+    Option.some(out)
+}
+
+fn entry(item: frame.Item) -> bool {
+    const four: usize = 4
+    const wide: usize = 16
+    const length = item.body.size()
+    early item.tag == frame.Tag.host.raw() => length > 0
+    early item.tag == frame.Tag.address.raw() => length == four || length == wide
+    true
+}
+
+fn state(valid: bool) -> u8 {
+    early valid => Status.valid.raw()
+    Status.format.raw()
+}
+
+fn check(result: Option<bool>) -> u8 {
+    switch result {
+        Option.some(valid) => state(valid)
+        Option.none => Status.format.raw()
+    }
+}
+
+State : Self {
+    fn summary(self: &Self) -> Summary {
+        Summary { flags: self.flags, scope: self.scope, limit: self.limit, names: frame.Span { start: self.start, end: self.end } }
+    }
+    fn core(self: &var Self, slice: Slice) -> Option<bool> {
+        let outer = frame.Reader.range(slice.source.data, slice.span)
+        const list = outer.expect(frame.Tag.sequence.raw())?
+        early !outer.done() => Option.none
+        let reader = frame.Reader.range(slice.source.data, list.body)
+        self.flags = self.flags | Flag.core.raw()
+        early reader.done() => Option.some(true)
+        const first = reader.next()?
+        early first.tag != frame.Tag.boolean.raw() => Option.none
+        const flag = slice.source.boolean(first)?
+        early !flag => Option.none
+        self.flags = self.flags | Flag.parent.raw()
+        early reader.done() => Option.some(true)
+        const second = reader.expect(frame.Tag.integer.raw())?
+        early !reader.done() => Option.none
+        const bound = slice.source.small(second)?
+        early bound > top => Option.none
+        self.flags = self.flags | Flag.limit.raw()
+        self.limit = bound.as<u8>()
+        Option.some(true)
+    }
+    fn scope(self: &var Self, slice: Slice) -> Option<bool> {
+        let outer = frame.Reader.range(slice.source.data, slice.span)
+        const item = outer.expect(frame.Tag.bits.raw())?
+        early !outer.done() => Option.none
+        const value = slice.source.bits(item)?
+        const flags = mask(slice.source.data, value)?
+        self.flags = self.flags | Flag.scope.raw()
+        self.scope = flags
+        Option.some(true)
+    }
+    fn role(self: &var Self, slice: Slice) -> Option<bool> {
+        let outer = frame.Reader.range(slice.source.data, slice.span)
+        const list = outer.expect(frame.Tag.sequence.raw())?
+        early !outer.done() => Option.none
+        let reader = frame.Reader.range(slice.source.data, list.body)
+        early reader.done() => Option.none
+        self.flags = self.flags | Flag.role.raw()
+        const scanner = scheme.Scanner { source: slice.source }
+        loop {
+            early reader.done() => break Option.some(true)
+            const part = reader.expect(frame.Tag.object.raw())?
+            const code = slice.source.object(part)?
+            early !scanner.server(code) => continue
+            self.flags = self.flags | Flag.server.raw()
+        }
+    }
+    fn names(self: &var Self, slice: Slice) -> Option<bool> {
+        let outer = frame.Reader.range(slice.source.data, slice.span)
+        const list = outer.expect(frame.Tag.sequence.raw())?
+        early !outer.done() => Option.none
+        let reader = frame.Reader.range(slice.source.data, list.body)
+        early reader.done() => Option.none
+        loop {
+            early reader.done() => break
+            const item = reader.next()?
+            early !entry(item) => Option.none
+        }
+        self.flags = self.flags | Flag.names.raw()
+        self.start = list.body.start
+        self.end = list.body.end
+        Option.some(true)
+    }
+    fn apply(self: &var Self, kind: u8, slice: Slice) -> u8 {
+        early kind == scheme.Extension.core.raw() => check(self.core(slice))
+        early kind == scheme.Extension.scope.raw() => check(self.scope(slice))
+        early kind == scheme.Extension.purpose.raw() => check(self.role(slice))
+        early kind == scheme.Extension.names.raw() => check(self.names(slice))
+        Status.valid.raw()
+    }
+    fn finish(self: &var Self, code: frame.Span, slice: Slice) -> Option<frame.Span> {
+        const scanner = scheme.Scanner { source: slice.source }
+        const kind = scanner.extension(code)
+        const current = self.apply(kind, slice)
+        early current != Status.valid.raw() => Option.none
+        Option.some(code)
+    }
+    fn step(self: &var Self, source: frame.Source, item: frame.Item) -> Option<frame.Span> {
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(source.data, item.body)
+        const first = reader.expect(frame.Tag.object.raw())?
+        const code = source.object(first)?
+        const next = reader.next()?
+        const part = Slice { source, span: next.body }
+        early next.tag == frame.Tag.octets.raw() && reader.done() => self.finish(code, part)
+        early next.tag != frame.Tag.boolean.raw() => Option.none
+        const flag = source.boolean(next)?
+        early !flag => Option.none
+        const value = reader.expect(frame.Tag.octets.raw())?
+        early !reader.done() => Option.none
+        const scanner = scheme.Scanner { source }
+        const kind = scanner.extension(code)
+        early kind == scheme.Extension.other.raw() => Option.some(frame.Span { start: 0, end: 0 })
+        self.finish(code, Slice { source, span: value.body })
+    }
+}
+
+fn inner(data: &[u8], wrapper: frame.Item) -> Option<frame.Span> {
+    early wrapper.tag != frame.Tag.three.raw() => Option.none
+    let outer = frame.Reader.range(data, wrapper.body)
+    const list = outer.expect(frame.Tag.sequence.raw())?
+    early !outer.done() => Option.none
+    Option.some(list.body)
+}
+
+pub fn parse(data: &[u8], wrapper: frame.Item) -> Outcome {
+    const zero = frame.Span { start: 0, end: 0 }
+    const source = frame.Source { data }
+    const body = switch inner(data, wrapper) {
+        Option.some(span) => span
+        Option.none => zero
+    }
+    early body.size() == 0 => fail(Status.format.raw())
+    let reader = frame.Reader.range(source.data, body)
+    early reader.done() => fail(Status.format.raw())
+    let builder = State { flags: 0, scope: 0, limit: 0, start: 0, end: 0 }
+    let list: [frame.Span; 32] = [zero; 32]
+    let count: usize = 0
+    loop {
+        early reader.done() => break Outcome { state: Status.valid.raw(), summary: builder.summary() }
+        const item = switch reader.next() {
+            Option.some(found) => found
+            Option.none => break fail(Status.format.raw())
+        }
+        const code = switch builder.step(source, item) {
+            Option.some(found) => found
+            Option.none => break fail(Status.format.raw())
+        }
+        early code.size() == 0 => break fail(Status.strict.raw())
+        early seen(source.data, &list, count, code) || count >= capacity => break fail(Status.format.raw())
+        list[count] = code
+        count += 1
+    }
+}

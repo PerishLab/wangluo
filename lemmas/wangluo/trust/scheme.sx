@@ -1,0 +1,191 @@
+import wangluo.trust.frame
+
+pub enum Sign: u8 {
+    twist = 1
+    prime = 2
+    short = 3
+    long = 4
+    salt = 5
+    wide = 6
+}
+
+Sign : Copy {}
+
+pub enum Public: u8 {
+    twist = 1
+    prime = 2
+    factor = 3
+}
+
+Public : Copy {}
+
+pub enum Extension: u8 {
+    core = 1
+    scope = 2
+    purpose = 3
+    names = 4
+    other = 5
+}
+
+Extension : Copy {}
+
+const small: u64 = 32
+const large: u64 = 64
+
+pub view Scanner {
+    pub source: frame.Source
+}
+
+Scanner : Copy {}
+
+fn blank(reader: &var frame.Reader) -> bool {
+    early reader.done() => true
+    switch reader.next() {
+        Option.some(found) => frame.null(found) && reader.done()
+        Option.none => false
+    }
+}
+
+fn exact(reader: &var frame.Reader) -> bool {
+    switch reader.next() {
+        Option.some(found) => frame.null(found) && reader.done()
+        Option.none => false
+    }
+}
+
+Scanner : Self {
+    fn hash(self: Self, item: frame.Item) -> Option<u64> {
+        const digest: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+        const broad: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(self.source.data, item.body)
+        const entry = reader.expect(frame.Tag.object.raw())?
+        const code = self.source.object(entry)?
+        early !blank(&var reader) => Option.none
+        early self.source.equal(code, &digest) => Option.some(small)
+        early self.source.equal(code, &broad) => Option.some(large)
+        Option.none
+    }
+    fn decode(self: Self, item: frame.Item, expect: u64) -> Option<bool> {
+        const mask: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(self.source.data, item.body)
+        const entry = reader.expect(frame.Tag.object.raw())?
+        const code = self.source.object(entry)?
+        early !self.source.equal(code, &mask) => Option.none
+        const inner = reader.expect(frame.Tag.sequence.raw())?
+        early !reader.done() => Option.none
+        const value = self.hash(inner)?
+        Option.some(value == expect)
+    }
+    fn expand(self: Self, item: frame.Item, expect: u64) -> bool {
+        switch self.decode(item, expect) {
+            Option.some(ok) => ok
+            Option.none => false
+        }
+    }
+    fn open(self: Self, outer: frame.Item, tag: u8) -> Option<frame.Item> {
+        let reader = frame.Reader.range(self.source.data, outer.body)
+        const inner = reader.expect(tag)?
+        early !reader.done() => Option.none
+        Option.some(inner)
+    }
+    fn finish(self: Self, reader: &var frame.Reader) -> Option<bool> {
+        const wrap = reader.expect(frame.Tag.three.raw())?
+        early !reader.done() => Option.none
+        const item = self.open(wrap, frame.Tag.integer.raw())?
+        const value = self.source.small(item)?
+        Option.some(value == 1)
+    }
+    fn tail(self: Self, reader: &var frame.Reader) -> bool {
+        early reader.done() => true
+        switch self.finish(reader) {
+            Option.some(ok) => ok
+            Option.none => false
+        }
+    }
+    fn options(self: Self, item: frame.Item) -> Option<u8> {
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(self.source.data, item.body)
+        const first = reader.expect(frame.Tag.zero.raw())?
+        const mode = self.open(first, frame.Tag.sequence.raw())?
+        const size = self.hash(mode)?
+        const second = reader.expect(frame.Tag.one.raw())?
+        const seed = self.open(second, frame.Tag.sequence.raw())?
+        early !self.expand(seed, size) => Option.none
+        const third = reader.expect(frame.Tag.two.raw())?
+        const count = self.open(third, frame.Tag.integer.raw())?
+        const length = self.source.small(count)?
+        early length != size => Option.none
+        early !self.tail(&var reader) => Option.none
+        early size == small => Option.some(Sign.salt.raw())
+        Option.some(Sign.wide.raw())
+    }
+    fn pick(self: Self, reader: &var frame.Reader) -> Option<bool> {
+        const prime: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+        const option = reader.expect(frame.Tag.object.raw())?
+        early !reader.done() => Option.none
+        const code = self.source.object(option)?
+        Option.some(self.source.equal(code, &prime))
+    }
+    fn named(self: Self, reader: &var frame.Reader) -> bool {
+        switch self.pick(reader) {
+            Option.some(ok) => ok
+            Option.none => false
+        }
+    }
+    pub fn signature(self: Self, item: frame.Item) -> Option<u8> {
+        const twist: [u8; 3] = [0x2b, 0x65, 0x70]
+        const arc: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+        const short: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
+        const long: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d]
+        const salt: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(self.source.data, item.body)
+        const entry = reader.expect(frame.Tag.object.raw())?
+        const code = self.source.object(entry)?
+        early self.source.equal(code, &twist) && reader.done() => Option.some(Sign.twist.raw())
+        early self.source.equal(code, &arc) && reader.done() => Option.some(Sign.prime.raw())
+        early self.source.equal(code, &short) && exact(&var reader) => Option.some(Sign.short.raw())
+        early self.source.equal(code, &long) && exact(&var reader) => Option.some(Sign.long.raw())
+        early !self.source.equal(code, &salt) => Option.none
+        const option = reader.expect(frame.Tag.sequence.raw())?
+        early !reader.done() => Option.none
+        self.options(option)
+    }
+    pub fn public(self: Self, item: frame.Item) -> Option<u8> {
+        const twist: [u8; 3] = [0x2b, 0x65, 0x70]
+        const curve: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+        const factor: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+        const salt: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
+        early item.tag != frame.Tag.sequence.raw() => Option.none
+        let reader = frame.Reader.range(self.source.data, item.body)
+        const entry = reader.expect(frame.Tag.object.raw())?
+        const code = self.source.object(entry)?
+        early self.source.equal(code, &twist) && reader.done() => Option.some(Public.twist.raw())
+        early self.source.equal(code, &curve) && self.named(&var reader) => Option.some(Public.prime.raw())
+        early self.source.equal(code, &factor) && exact(&var reader) => Option.some(Public.factor.raw())
+        early !self.source.equal(code, &salt) => Option.none
+        early reader.done() => Option.some(Public.factor.raw())
+        const option = reader.expect(frame.Tag.sequence.raw())?
+        early !reader.done() => Option.none
+        const parsed = self.options(option)?
+        early parsed == 0 => Option.none
+        Option.some(Public.factor.raw())
+    }
+    pub fn extension(self: Self, code: frame.Span) -> u8 {
+        const core: [u8; 3] = [0x55, 0x1d, 0x13]
+        const scope: [u8; 3] = [0x55, 0x1d, 0x0f]
+        const purpose: [u8; 3] = [0x55, 0x1d, 0x25]
+        const names: [u8; 3] = [0x55, 0x1d, 0x11]
+        early self.source.equal(code, &core) => Extension.core.raw()
+        early self.source.equal(code, &scope) => Extension.scope.raw()
+        early self.source.equal(code, &purpose) => Extension.purpose.raw()
+        early self.source.equal(code, &names) => Extension.names.raw()
+        Extension.other.raw()
+    }
+    pub fn server(self: Self, code: frame.Span) -> bool {
+        const target: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+        self.source.equal(code, &target)
+    }
+}
