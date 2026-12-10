@@ -1,0 +1,57 @@
+pub const home: u8 = 127
+pub const system: u16 = 1024
+pub const floor: u16 = 49152
+pub const secure: u16 = 443
+pub const domain: u16 = 53
+
+pub struct Four {
+    pub octets: [u8; 4]
+}
+
+Four : Copy {}
+
+pub struct Six {
+    pub segments: [u16; 8]
+}
+
+Six : Copy {}
+
+Four : Self {
+    pub fn local(self: &Self) -> bool {
+        self.octets[0] == home
+    }
+    pub fn zero(self: &Self) -> bool {
+        for index in 0..self.octets.len() {
+            early self.octets[index] != 0 => false
+        }
+        true
+    }
+}
+
+Six : Self {
+    pub fn local(self: &Self) -> bool {
+        const tail: usize = 7
+        for index in 0..tail {
+            early self.segments[index] != 0 => false
+        }
+        self.segments[tail] == 1
+    }
+    pub fn zero(self: &Self) -> bool {
+        for index in 0..self.segments.len() {
+            early self.segments[index] != 0 => false
+        }
+        true
+    }
+}
+
+pub fn usable(port: u16) -> bool {
+    port != 0
+}
+
+pub fn privileged(port: u16) -> bool {
+    port != 0 && port < system
+}
+
+pub fn dynamic(port: u16) -> bool {
+    port >= floor
+}
