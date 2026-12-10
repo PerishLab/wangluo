@@ -13,3 +13,20 @@
 | Reactor Session | 三端非阻塞套接字连接、超时竞速与端到端 HTTPS/SSE/S3 会话 | 唯一接触宿主 `net`、`clock`、`entropy` 的外层适配面 |
 
 外部单元测试与协议向量归档于 [Wangluo 规格源](https://specs.wangluo.perish.uk)。
+
+## N1 模块契约
+
+N1 交付纯 `.sx` 静态主机表、解析器配置、DNS 报文编解码与有界解析状态机，全部位于 `lemmas/wangluo/`，不含宿主 `net` / `clock` / `entropy` 副作用。
+
+| 模块 | 契约 |
+| --- | --- |
+| `text` | 主机族、标点、有界扫描与地址比较 |
+| `endpoint` | IPv4/IPv6 端点、回环判定与端口分类 |
+| `host` | 静态主机表行解析与按名查找 |
+| `book` | 解析器配置：对端、搜索后缀、`dots` 与 `tries` |
+| `label` | 域名标签编解码、压缩指针跳转与有界合法性 |
+| `head` | DNS 报文头扫描、写出与 TCP 长度成帧 |
+| `query` | 查询类型/类与问题区段编码 |
+| `reply` | 应答记录与分段扫描 |
+| `answer` | 地址抽取与有界槽位保存/装载 |
+| `seek` | 有界解析状态机：候选、查询、跟随、深度与环路失败 |

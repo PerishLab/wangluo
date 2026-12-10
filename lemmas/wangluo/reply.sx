@@ -1,0 +1,184 @@
+import wangluo.{endpoint, head, label, query}
+
+pub struct Slot {
+    pub kind: query.Kind
+    pub life: u32
+    pub rest: usize
+    pub four: endpoint.Four
+    pub six: endpoint.Six
+}
+
+Slot : Copy {}
+
+pub struct Record {
+    pub slot: Slot
+    pub owner: label.Span
+    pub alias: label.Span
+}
+
+Record : Copy {}
+
+struct Meta {
+    kind: u16
+    life: u32
+    rest: usize
+    at: usize
+    class: u16
+}
+
+Meta : Copy {}
+
+enum Width: u8 {
+    host = 4
+    meta = 10
+    six = 16
+    kind = 2
+    size = 8
+}
+
+fn blank(mark: usize) -> label.Span {
+    label.Span { start: mark, end: mark, rest: mark }
+}
+
+view Wire {
+    bytes: &[u8]
+}
+
+Wire : Copy {}
+
+fn span(width: Width) -> usize {
+    width.raw().into<usize>()
+}
+
+Wire : Self {
+    fn room(self: Self, at: usize, need: usize) -> bool {
+        early at > self.bytes.len() => false
+        need <= self.bytes.len() - at
+    }
+    fn quad(self: Self, at: usize) -> Option<endpoint.Four> {
+        early !self.room(at, span(Width.host)) => Option.none
+        let octets: [u8; 4] = [0; 4]
+        for index in 0..4 {
+            octets[index] = self.bytes[at + index]
+        }
+        Option.some(endpoint.Four { octets })
+    }
+    fn wide(self: Self, at: usize) -> Option<endpoint.Six> {
+        early !self.room(at, span(Width.six)) => Option.none
+        let segments: [u16; 8] = [0; 8]
+        for index in 0..8 {
+            segments[index] = head.word(self.bytes, at + index * 2)?
+        }
+        Option.some(endpoint.Six { segments })
+    }
+}
+
+pub struct Question {
+    pub name: label.Span
+    pub kind: u16
+    pub class: u16
+    pub rest: usize
+}
+
+Question : Copy {}
+
+pub fn question(bytes: &[u8], at: usize, sink: &var label.Sink) -> Option<Question> {
+    const name = sink.take(bytes, at)?
+    const kind = head.word(bytes, name.rest)?
+    const class = head.word(bytes, name.rest + span(Width.kind))?
+    Option.some(Question { name, kind, class, rest: name.rest + span(Width.host) })
+}
+
+pub fn after(bytes: &[u8], item: head.Head) -> Option<usize> {
+    const bound = head.Bound.size
+    let at = bound.raw().into<usize>()
+    let store: [u8; label.limit] = [0; label.limit]
+    for index in 0..item.asks.into<usize>() {
+        let sink = label.Sink { bytes: &var store, at: 0 }
+        at = question(bytes, at, &var sink)?.rest
+    }
+    Option.some(at)
+}
+
+fn alias(bytes: &[u8], sink: &var label.Sink, meta: Meta) -> Option<Record> {
+    const name = sink.take(&bytes[..meta.rest], meta.at)?
+    early name.rest != meta.rest => Option.none
+    const slot = Slot { kind: query.Kind.alias, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
+    Option.some(Record { slot, owner: blank(0), alias: name })
+}
+
+fn address(wire: Wire, meta: Meta) -> Option<Record> {
+    early meta.rest - meta.at != span(Width.host) => Option.none
+    const four = wire.quad(meta.at)?
+    const slot = Slot { kind: query.Kind.four, life: meta.life, rest: meta.rest, four, six: endpoint.Six { segments: [0; 8] } }
+    Option.some(Record { slot, owner: blank(0), alias: blank(0) })
+}
+
+fn remote(wire: Wire, meta: Meta) -> Option<Record> {
+    early meta.rest - meta.at != span(Width.six) => Option.none
+    const six = wire.wide(meta.at)?
+    const slot = Slot { kind: query.Kind.six, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six }
+    Option.some(Record { slot, owner: blank(0), alias: blank(0) })
+}
+
+fn load(bytes: &[u8], sink: &var label.Sink, meta: Meta) -> Option<Record> {
+    early meta.class != query.Class.site.raw() => Option.some(unknown(meta))
+    early meta.kind == query.Kind.four.raw() => address(Wire { bytes }, meta)
+    early meta.kind == query.Kind.six.raw() => remote(Wire { bytes }, meta)
+    early meta.kind == query.Kind.alias.raw() => alias(bytes, sink, meta)
+    Option.some(unknown(meta))
+}
+
+fn unknown(meta: Meta) -> Record {
+    const slot = Slot { kind: query.Kind.other, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
+    Record { slot, owner: blank(0), alias: blank(0) }
+}
+
+pub fn record(bytes: &[u8], at: usize, store: &var [u8]) -> Option<Record> {
+    let sink = label.Sink { bytes: store, at: 0 }
+    const owner = sink.take(bytes, at)?
+    const wire = Wire { bytes }
+    early !wire.room(owner.rest, span(Width.meta)) => Option.none
+    const kind = head.word(bytes, owner.rest)?
+    const class = head.word(bytes, owner.rest + span(Width.kind))?
+    const life = head.long(bytes, owner.rest + span(Width.host))?
+    const size = head.word(bytes, owner.rest + span(Width.size))?
+    const data = owner.rest + span(Width.meta)
+    const need = size.into<usize>()
+    early !wire.room(data, need) => Option.none
+    const record = load(bytes, &var sink, Meta { kind, life, rest: data + need, at: data, class })?
+    Option.some(Record { owner, ..record })
+}
+
+pub struct Sections {
+    pub answers: usize
+    pub zone: usize
+    pub extra: usize
+}
+
+Sections : Copy {}
+
+pub const space: usize = label.limit * 2
+
+struct Range {
+    start: usize
+    count: u16
+}
+
+fn walk(bytes: &[u8], range: Range) -> Option<usize> {
+    let store: [u8; space] = [0; space]
+    let at = range.start
+    for index in 0..range.count.into<usize>() {
+        at = record(bytes, at, &var store)?.slot.rest
+    }
+    Option.some(at)
+}
+
+pub fn sections(bytes: &[u8], item: head.Head) -> Option<Sections> {
+    const answers = after(bytes, item)?
+    const zone = walk(bytes, Range { start: answers, count: item.answers })?
+    const extra = walk(bytes, Range { start: zone, count: item.zone })?
+    const end = walk(bytes, Range { start: extra, count: item.extra })?
+    early end != bytes.len() => Option.none
+    Option.some(Sections { answers, zone, extra })
+}

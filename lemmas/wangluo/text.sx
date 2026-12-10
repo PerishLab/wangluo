@@ -1,0 +1,280 @@
+import wangluo.endpoint
+
+pub enum Family {
+    four
+    six
+}
+
+Family : Copy {}
+
+pub struct Host {
+    pub family: Family
+    pub four: endpoint.Four
+    pub six: endpoint.Six
+}
+
+Host : Copy {}
+
+pub view Source {
+    pub bytes: &[u8]
+}
+
+Source : Copy {}
+
+pub enum Mark: u8 {
+    hash = 35
+    space = 32
+    pad = 9
+    line = 10
+    feed = 13
+    dot = 46
+    colon = 58
+    zero = 48
+    nine = 57
+}
+
+pub struct Cursor {
+    pub at: usize
+}
+
+struct Draft {
+    parts: [u16; 8]
+    count: usize
+    gap: usize
+    at: usize
+}
+
+fn nibble(byte: u8) -> u8 {
+    early byte >= Mark.zero.raw() && byte <= Mark.nine.raw() => byte - Mark.zero.raw()
+    const lower = byte | 32
+    early lower >= 97 && lower <= 102 => lower - 87
+    255
+}
+
+fn digit(byte: u8) -> bool {
+    byte >= Mark.zero.raw() && byte <= Mark.nine.raw()
+}
+
+fn gap(byte: u8) -> bool {
+    byte == Mark.space.raw() || byte == Mark.pad.raw()
+}
+
+fn stop(byte: u8) -> bool {
+    byte == Mark.line.raw() || byte == Mark.feed.raw()
+}
+
+pub fn edge(byte: u8) -> bool {
+    gap(byte) || stop(byte) || byte == Mark.hash.raw()
+}
+
+pub fn fold(byte: u8) -> u8 {
+    const first: u8 = 65
+    const last: u8 = 90
+    early byte >= first && byte <= last => byte + 32
+    byte
+}
+
+pub fn equal(left: &[u8], right: &[u8]) -> bool {
+    early left.len() != right.len() => false
+    for index in 0..left.len() {
+        early fold(left[index]) != fold(right[index]) => false
+    }
+    true
+}
+
+Cursor : Self {
+    pub fn skip(self: &var Self, source: &[u8]) {
+        loop {
+            early self.at >= source.len() || !gap(source[self.at]) => break
+            self.at += 1
+        }
+    }
+    pub fn note(self: &var Self, source: &[u8]) {
+        loop {
+            early self.at >= source.len() || stop(source[self.at]) => break
+            self.at += 1
+        }
+    }
+    fn feed(self: &var Self, source: &[u8]) {
+        self.at += 1
+        early self.at >= source.len()
+        early source[self.at] != Mark.line.raw()
+        self.at += 1
+    }
+    pub fn wrap(self: &var Self, source: &[u8]) {
+        early self.at >= source.len()
+        early source[self.at] == Mark.feed.raw() => self.feed(source)
+        early source[self.at] != Mark.line.raw()
+        self.at += 1
+    }
+    pub fn rest(self: &var Self, source: &[u8]) {
+        self.note(source)
+        self.wrap(source)
+    }
+    pub fn token(self: &var Self, source: &[u8]) -> usize {
+        const start = self.at
+        loop {
+            early self.at >= source.len() || edge(source[self.at]) => break
+            self.at += 1
+        }
+        self.at - start
+    }
+}
+
+enum Gap: u8 {
+    none = 8
+}
+
+fn none(gap: Gap) -> usize {
+    gap.raw().into<usize>()
+}
+
+fn packed(parts: [u16; 8]) -> endpoint.Six {
+    endpoint.Six { segments: parts }
+}
+
+fn shifted(draft: Draft) -> Option<endpoint.Six> {
+    early draft.count >= 8 => Option.none
+    const zeros = 8 - draft.count
+    let segments: [u16; 8] = [0; 8]
+    for index in 0..draft.gap {
+        segments[index] = draft.parts[index]
+    }
+    const rest = draft.count - draft.gap
+    for index in 0..rest {
+        segments[draft.gap + zeros + index] = draft.parts[draft.gap + index]
+    }
+    Option.some(endpoint.Six { segments })
+}
+
+fn expand(draft: Draft) -> Option<endpoint.Six> {
+    early draft.gap == none(Gap.none) && draft.count != 8 => Option.none
+    early draft.gap == none(Gap.none) => Option.some(packed(draft.parts))
+    shifted(draft)
+}
+
+Draft : Self {
+    fn group(self: &var Self, bytes: &[u8]) -> bool {
+        early self.count >= 8 => false
+        let value: u16 = 0
+        let digits: usize = 0
+        loop {
+            early digits == 4 => break
+            early self.at >= bytes.len() => break
+            const part = nibble(bytes[self.at])
+            early part > 15 => break
+            value = (value << 4) | part.into<u16>()
+            self.at += 1
+            digits += 1
+        }
+        early digits == 0 => false
+        self.parts[self.count] = value
+        self.count += 1
+        true
+    }
+    fn open(self: &var Self, bytes: &[u8]) -> bool {
+        early self.gap != none(Gap.none) => false
+        self.gap = self.count
+        self.at += 1
+        early self.at < bytes.len() && bytes[self.at] == Mark.colon.raw() => false
+        true
+    }
+    fn cut(self: &var Self, bytes: &[u8]) -> bool {
+        early self.at >= bytes.len() => true
+        early bytes[self.at] != Mark.colon.raw() => false
+        self.at += 1
+        self.at < bytes.len()
+    }
+    fn tail(self: &var Self, bytes: &[u8]) -> bool {
+        early !self.group(bytes) => false
+        self.cut(bytes)
+    }
+    fn step(self: &var Self, bytes: &[u8]) -> bool {
+        early bytes[self.at] == Mark.colon.raw() => self.open(bytes)
+        self.tail(bytes)
+    }
+    fn rest(self: &var Self, bytes: &[u8]) -> bool {
+        loop {
+            early self.at >= bytes.len() => break
+            early !self.step(bytes) => false
+        }
+        true
+    }
+    fn head(self: &var Self, bytes: &[u8]) -> bool {
+        early bytes.len() < 2 || bytes[1] != Mark.colon.raw() => false
+        self.gap = 0
+        self.at = 2
+        early self.at < bytes.len() && bytes[self.at] == Mark.colon.raw() => false
+        self.rest(bytes)
+    }
+    fn fill(self: &var Self, bytes: &[u8]) -> bool {
+        early bytes.len() == 0 => false
+        early bytes[0] == Mark.colon.raw() => self.head(bytes)
+        self.rest(bytes)
+    }
+}
+
+Source : Self {
+    pub fn four(self: Self) -> Option<endpoint.Four> {
+        let octets: [u8; 4] = [0; 4]
+        let at: usize = 0
+        for part in 0..4 {
+            early at >= self.bytes.len() || !digit(self.bytes[at]) => Option.none
+            let value: u16 = 0
+            const begin = at
+            loop {
+                early at >= self.bytes.len() || !digit(self.bytes[at]) => break
+                const next = value * 10 + (self.bytes[at] - Mark.zero.raw()).into<u16>()
+                early next > 255 => Option.none
+                value = next
+                at += 1
+            }
+            early at == begin => Option.none
+            octets[part] = value.as<u8>()
+            early part == 3 => break
+            early at >= self.bytes.len() || self.bytes[at] != Mark.dot.raw() => Option.none
+            at += 1
+        }
+        early at != self.bytes.len() => Option.none
+        Option.some(endpoint.Four { octets })
+    }
+    pub fn six(self: Self) -> Option<endpoint.Six> {
+        let draft = Draft { parts: [0; 8], count: 0, gap: none(Gap.none), at: 0 }
+        early !draft.fill(self.bytes) => Option.none
+        early draft.at != self.bytes.len() => Option.none
+        expand(draft)
+    }
+    fn wide(self: Self) -> Option<Host> {
+        switch self.six() {
+            Option.some(six) => Option.some(Host { family: Family.six, four: endpoint.Four { octets: [0; 4] }, six })
+            Option.none => Option.none
+        }
+    }
+    pub fn host(self: Self) -> Option<Host> {
+        switch self.four() {
+            Option.some(four) => Option.some(Host { family: Family.four, four, six: endpoint.Six { segments: [0; 8] } })
+            Option.none => self.wide()
+        }
+    }
+}
+
+pub fn same(left: endpoint.Four, right: endpoint.Four) -> bool {
+    for index in 0..left.octets.len() {
+        early left.octets[index] != right.octets[index] => false
+    }
+    true
+}
+
+pub fn alike(left: endpoint.Six, right: endpoint.Six) -> bool {
+    for index in 0..left.segments.len() {
+        early left.segments[index] != right.segments[index] => false
+    }
+    true
+}
+
+pub fn accept(family: Family, want: Option<Family>) -> bool {
+    switch want {
+        Option.some(kind) => kind == family
+        Option.none => true
+    }
+}

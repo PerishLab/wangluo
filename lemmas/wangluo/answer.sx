@@ -1,0 +1,81 @@
+import wangluo.{endpoint, head, label, query, reply, text}
+
+pub view Hunt {
+    pub bytes: &[u8]
+    pub name: &[u8]
+    pub kind: query.Kind
+}
+
+Hunt : Copy {}
+
+pub struct Range {
+    pub start: usize
+    pub count: usize
+}
+
+Range : Copy {}
+
+Hunt : Self {
+    pub fn verify(self: Self) -> Option<bool> {
+        let store: [u8; label.limit] = [0; label.limit]
+        let sink = label.Sink { bytes: &var store, at: 0 }
+        const item = reply.question(self.bytes, head.Bound.size.raw().into<usize>(), &var sink)?
+        Option.some(item.kind == self.kind.raw() && item.class == query.Class.site.raw() && label.equal(&store[item.name.start..item.name.end], self.name))
+    }
+    pub fn find(self: Self, range: Range, store: &var [u8]) -> Option<reply.Record> {
+        let at = range.start
+        for index in 0..range.count {
+            const item = reply.record(self.bytes, at, store)?
+            at = item.slot.rest
+            early !label.equal(&store[item.owner.start..item.owner.end], self.name) => continue
+            early item.slot.kind == self.kind || item.slot.kind == query.Kind.alias => Option.some(item)
+        }
+        Option.none
+    }
+}
+
+pub fn address(slot: reply.Slot) -> text.Host {
+    early slot.kind == query.Kind.six => text.Host { family: text.Family.six, four: slot.four, six: slot.six }
+    text.Host { family: text.Family.four, four: slot.four, six: slot.six }
+}
+
+pub const space: usize = 21
+
+enum Shape: u8 {
+    four = 4
+    six = 16
+}
+
+pub fn save(item: text.Host, slot: &var [u8]) -> bool {
+    early slot.len() < space => false
+    const wide = Shape.four.raw().into<usize>() + 1
+    for index in 0..item.four.octets.len() {
+        slot[index + 1] = item.four.octets[index]
+    }
+    for index in 0..item.six.segments.len() {
+        head.store(slot, wide + index * 2, item.six.segments[index])
+    }
+    early item.family == text.Family.six => stamp(slot, Shape.six)
+    stamp(slot, Shape.four)
+}
+
+fn stamp(slot: &var [u8], shape: Shape) -> bool {
+    slot[0] = shape.raw()
+    true
+}
+
+pub fn load(slot: &[u8]) -> Option<text.Host> {
+    early slot.len() < space => Option.none
+    let octets: [u8; 4] = [0; 4]
+    let segments: [u16; 8] = [0; 8]
+    const wide = Shape.four.raw().into<usize>() + 1
+    for index in 0..octets.len() {
+        octets[index] = slot[index + 1]
+    }
+    for index in 0..segments.len() {
+        segments[index] = head.word(slot, wide + index * 2)?
+    }
+    early slot[0] == Shape.six.raw() => Option.some(text.Host { family: text.Family.six, four: endpoint.Four { octets }, six: endpoint.Six { segments } })
+    early slot[0] != Shape.four.raw() => Option.none
+    Option.some(text.Host { family: text.Family.four, four: endpoint.Four { octets }, six: endpoint.Six { segments } })
+}

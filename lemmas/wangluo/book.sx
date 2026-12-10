@@ -1,0 +1,193 @@
+import wangluo.text
+
+pub struct Span {
+    pub start: usize
+    pub end: usize
+}
+
+Span : Copy {}
+
+pub view Book {
+    pub source: &[u8]
+    pub peers: &[text.Host]
+    pub search: &[Span]
+    pub dots: u8
+    pub tries: u8
+}
+
+Book : Copy {}
+
+enum Bound: u8 {
+    dots = 1
+    tries = 2
+    ceiling = 15
+    retry = 5
+    peers = 3
+    search = 6
+}
+
+struct Cursor {
+    at: usize
+    peers: usize
+    search: usize
+    dots: u8
+    tries: u8
+}
+
+fn cap(value: u8, high: u8) -> u8 {
+    early value > high => high
+    value
+}
+
+fn whole(bytes: &[u8]) -> Option<u8> {
+    early bytes.len() == 0 => Option.none
+    let value: u16 = 0
+    for index in 0..bytes.len() {
+        const byte = bytes[index]
+        early byte < text.Mark.zero.raw() || byte > text.Mark.nine.raw() => Option.none
+        const next = value * 10 + (byte - text.Mark.zero.raw()).into<u16>()
+        value = cap(next.as<u8>(), Bound.ceiling.raw()).into<u16>()
+    }
+    Option.some(value.as<u8>())
+}
+
+fn after(token: &[u8], size: usize) -> Option<u8> {
+    early size == 0 => Option.none
+    whole(&token[size..])
+}
+
+fn spell(which: u8, want: &var [u8]) -> usize {
+    early which == 0 => "nameserver".write(want, 0)
+    early which == 1 => "search".write(want, 0)
+    "options".write(want, 0)
+}
+
+fn tagged(word: &[u8], which: u8) -> bool {
+    let want: [u8; 16] = [0; 16]
+    const end = spell(which, &var want)
+    text.equal(word, &want[..end])
+}
+
+Cursor : Self {
+    fn skip(self: &var Self, source: &[u8]) {
+        loop {
+            early self.at >= source.len() => break
+            const byte = source[self.at]
+            early byte != text.Mark.space.raw() && byte != text.Mark.pad.raw() => break
+            self.at += 1
+        }
+    }
+    fn wrap(self: &var Self, source: &[u8]) {
+        early self.at >= source.len()
+        const feed = source[self.at] == text.Mark.feed.raw()
+        const line = source[self.at] == text.Mark.line.raw()
+        early !feed && !line
+        self.at += 1
+        early !feed || self.at >= source.len() || source[self.at] != text.Mark.line.raw()
+        self.at += 1
+    }
+    fn rest(self: &var Self, source: &[u8]) {
+        loop {
+            early self.at >= source.len() || source[self.at] == text.Mark.line.raw() || source[self.at] == text.Mark.feed.raw() => break
+            self.at += 1
+        }
+        self.wrap(source)
+    }
+    fn token(self: &var Self, source: &[u8]) -> usize {
+        const start = self.at
+        loop {
+            early self.at >= source.len() || text.edge(source[self.at]) => break
+            self.at += 1
+        }
+        self.at - start
+    }
+    fn keep(self: &var Self, source: &[u8], peers: &var [text.Host], item: text.Host) {
+        early self.peers >= peers.len() || self.peers >= Bound.peers.raw().into<usize>() => self.rest(source)
+        peers[self.peers] = item
+        self.peers += 1
+        self.rest(source)
+    }
+    fn peer(self: &var Self, source: &[u8], peers: &var [text.Host]) {
+        self.skip(source)
+        early self.at >= source.len() || text.edge(source[self.at]) => self.rest(source)
+        const start = self.at
+        const size = self.token(source)
+        const host = text.Source { bytes: &source[start..start + size] }.host()
+        switch host {
+            Option.some(item) => self.keep(source, peers, item)
+            Option.none => self.rest(source)
+        }
+    }
+    fn zone(self: &var Self, source: &[u8], search: &var [Span]) {
+        loop {
+            self.skip(source)
+            early self.at >= source.len() || text.edge(source[self.at]) => break
+            const start = self.at
+            const size = self.token(source)
+            early size == 0 => break
+            early self.search >= search.len() || self.search >= Bound.search.raw().into<usize>() => break
+            search[self.search] = Span { start, end: start + size }
+            self.search += 1
+        }
+        self.rest(source)
+    }
+    fn grade(self: &var Self, value: u8) {
+        self.dots = cap(value, Bound.ceiling.raw())
+    }
+    fn attempts(self: &var Self, token: &[u8]) {
+        switch after(token, token.prefix(`attempts:`)) {
+            Option.some(value) => self.retry(value)
+            Option.none => self.idle()
+        }
+    }
+    fn retry(self: &var Self, value: u8) {
+        early value == 0 => self.retry(1)
+        self.tries = cap(value, Bound.retry.raw())
+    }
+    fn idle(self: &Self) {
+        early self.tries == self.tries
+    }
+    fn flag(self: &var Self, token: &[u8]) {
+        switch after(token, token.prefix(`ndots:`)) {
+            Option.some(value) => self.grade(value)
+            Option.none => self.attempts(token)
+        }
+    }
+    fn option(self: &var Self, source: &[u8]) {
+        loop {
+            self.skip(source)
+            early self.at >= source.len() || text.edge(source[self.at]) => break
+            const start = self.at
+            const size = self.token(source)
+            early size == 0 => break
+            self.flag(&source[start..start + size])
+        }
+        self.rest(source)
+    }
+    fn line(self: &var Self, source: &[u8], peers: &var [text.Host], search: &var [Span]) {
+        self.skip(source)
+        early self.at >= source.len() => self.rest(source)
+        early source[self.at] == text.Mark.hash.raw() => self.rest(source)
+        early source[self.at] == text.Mark.line.raw() || source[self.at] == text.Mark.feed.raw() => self.wrap(source)
+        const start = self.at
+        const size = self.token(source)
+        early size == 0 => self.rest(source)
+        const word = &source[start..start + size]
+        early tagged(word, 0) => self.peer(source, peers)
+        early tagged(word, 1) => self.zone(source, search)
+        early tagged(word, 2) => self.option(source)
+        self.rest(source)
+    }
+}
+
+pub fn parse(source: &[u8], peers: &var [text.Host], search: &var [Span]) -> Book {
+    let cursor = Cursor { at: 0, peers: 0, search: 0, dots: Bound.dots.raw(), tries: Bound.tries.raw() }
+    loop {
+        early cursor.at >= source.len() => break
+        const prior = cursor.at
+        cursor.line(source, peers, search)
+        early cursor.at > prior => continue
+        cursor.at += 1
+    }
+    Book { source, peers: &peers[..cursor.peers], search: &search[..cursor.search], dots: cursor.dots, tries: cursor.tries }
+}

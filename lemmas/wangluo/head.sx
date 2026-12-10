@@ -1,0 +1,137 @@
+pub struct Head {
+    pub tag: u16
+    pub bits: u16
+    pub asks: u16
+    pub answers: u16
+    pub zone: u16
+    pub extra: u16
+}
+
+Head : Copy {}
+
+pub enum Mask: u16 {
+    reply = 32768
+    opcode = 30720
+    author = 1024
+    clip = 512
+    desire = 256
+    allow = 128
+    code = 15
+}
+
+pub enum Bound: u8 {
+    size = 12
+}
+
+enum Slot: u8 {
+    tag = 0
+    bits = 2
+    asks = 4
+    answers = 6
+    zone = 8
+    extra = 10
+}
+
+enum Cap: u16 {
+    wide = 65535
+    prefix = 2
+}
+
+pub enum Road {
+    wire
+    stream
+}
+
+Road : Copy {}
+
+fn fits(total: usize, at: usize, need: usize) -> bool {
+    at <= total && need <= total - at
+}
+
+pub fn word(bytes: &[u8], at: usize) -> Option<u16> {
+    early !fits(bytes.len(), at, 2) => Option.none
+    const high = bytes[at].into<u16>()
+    const low = bytes[at + 1].into<u16>()
+    Option.some((high << 8) | low)
+}
+
+pub fn long(bytes: &[u8], at: usize) -> Option<u32> {
+    early !fits(bytes.len(), at, 4) => Option.none
+    const high = word(bytes, at)?
+    const low = word(bytes, at + 2)?
+    Option.some((high.into<u32>() << 16) | low.into<u32>())
+}
+
+pub fn store(out: &var [u8], at: usize, value: u16) -> bool {
+    early !fits(out.len(), at, 2) => false
+    out[at] = (value >> 8).as<u8>()
+    out[at + 1] = value.as<u8>()
+    true
+}
+
+pub fn scan(bytes: &[u8]) -> Option<Head> {
+    early !fits(bytes.len(), 0, Bound.size.raw().into<usize>()) => Option.none
+    Option.some(Head {
+        tag: word(bytes, Slot.tag.raw().into<usize>())?,
+        bits: word(bytes, Slot.bits.raw().into<usize>())?,
+        asks: word(bytes, Slot.asks.raw().into<usize>())?,
+        answers: word(bytes, Slot.answers.raw().into<usize>())?,
+        zone: word(bytes, Slot.zone.raw().into<usize>())?,
+        extra: word(bytes, Slot.extra.raw().into<usize>())?,
+    })
+}
+
+pub fn write(head: Head, out: &var [u8]) -> Option<usize> {
+    early !store(out, Slot.tag.raw().into<usize>(), head.tag) => Option.none
+    early !store(out, Slot.bits.raw().into<usize>(), head.bits) => Option.none
+    early !store(out, Slot.asks.raw().into<usize>(), head.asks) => Option.none
+    early !store(out, Slot.answers.raw().into<usize>(), head.answers) => Option.none
+    early !store(out, Slot.zone.raw().into<usize>(), head.zone) => Option.none
+    early !store(out, Slot.extra.raw().into<usize>(), head.extra) => Option.none
+    Option.some(Bound.size.raw().into<usize>())
+}
+
+Head : Self {
+    fn bit(self: Self, mask: Mask) -> bool {
+        (self.bits & mask.raw()) != 0
+    }
+    pub fn reply(self: Self) -> bool {
+        self.bit(Mask.reply)
+    }
+    pub fn clip(self: Self) -> bool {
+        const mask = Mask.clip
+        self.bit(mask)
+    }
+    pub fn opcode(self: Self) -> u16 {
+        const shift = 11
+        (self.bits & Mask.opcode.raw()) >> shift
+    }
+    pub fn author(self: Self) -> bool {
+        self.bit(Mask.author)
+    }
+    pub fn desire(self: Self) -> bool {
+        self.bit(Mask.desire)
+    }
+    pub fn allow(self: Self) -> bool {
+        self.bit(Mask.allow)
+    }
+    pub fn code(self: Self) -> u16 {
+        self.bits & Mask.code.raw()
+    }
+}
+
+pub fn frame(body: &[u8], out: &var [u8]) -> Option<usize> {
+    early body.len() > Cap.wide.raw().into<usize>() => Option.none
+    early !fits(out.len(), 0, Cap.prefix.raw().into<usize>()) || body.len() > out.len() - Cap.prefix.raw().into<usize>() => Option.none
+    early !store(out, 0, body.len().as<u16>()) => Option.none
+    (&var out[Cap.prefix.raw().into<usize>()..Cap.prefix.raw().into<usize>() + body.len()]).copy(body)
+    Option.some(Cap.prefix.raw().into<usize>() + body.len())
+}
+
+pub fn inner(bytes: &[u8]) -> Option<&[u8]> {
+    const size = word(bytes, 0)?
+    const need = size.into<usize>()
+    const prefix = Cap.prefix.raw().into<usize>()
+    early !fits(bytes.len(), prefix, need) || bytes.len() != prefix + need => Option.none
+    Option.some(&bytes[prefix..prefix + need])
+}
