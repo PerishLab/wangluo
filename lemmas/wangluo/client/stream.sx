@@ -1,0 +1,246 @@
+import wangluo.client.{pool, port, rest}
+import wangluo.name.text
+import wangluo.secure.alert
+import wangluo.wire.{client, code, event, request, token}
+
+enum Limit: usize {
+    chunk = 4096
+    body = 16384
+    turns = 256
+}
+
+Limit : Copy {}
+
+enum Flag: u8 {
+    active = 1
+    finished = 2
+}
+
+Flag : Copy {}
+
+const zero: u8 = 0
+
+pub struct Frame {
+    pub stage: u8
+    pub status: u16
+    pub error: u8
+    pub alert: u8
+    pub done: bool
+    pub delay: bool
+}
+
+Frame : Copy {}
+
+struct Meta {
+    start: usize
+    end: usize
+    status: u16
+    flags: u8
+    alert: u8
+}
+
+pub struct Stream {
+    reader: client.Client
+    events: event.Reader
+    body: List<u8>
+    scratch: List<u8>
+    meta: Meta
+}
+
+fn fail(status: u16, error: u8, code: u8) -> Frame {
+    Frame { stage: event.Stage.failed.raw(), status, error, alert: code, done: false, delay: false }
+}
+
+fn clear(meta: &var Meta) {
+    meta.start = 0
+    meta.end = 0
+}
+
+fn shift(data: &var [u8], meta: &var Meta) {
+    early meta.start >= meta.end => clear(meta)
+    early meta.start == 0
+    const left = meta.end - meta.start
+    for index in 0..left {
+        data[index] = data[meta.start + index]
+    }
+    meta.start = 0
+    meta.end = left
+}
+
+fn scan(events: &var event.Reader, data: &[u8], meta: &var Meta) -> event.Step {
+    const step = events.feed(&data[meta.start..meta.end])
+    meta.start += step.consumed
+    step
+}
+
+view Reader {
+    core: &var client.Client
+}
+
+Reader : Self {
+    fn arm(self: Self, head: bool) -> bool {
+        self.core.begin(head)
+    }
+    fn shut(self: Self) -> client.Step {
+        self.core.close()
+    }
+    fn status(self: Self) -> u16 {
+        self.core.status().status
+    }
+    fn stage(self: Self) -> u8 {
+        self.core.stage()
+    }
+    fn keep(self: Self) -> bool {
+        self.core.keep()
+    }
+}
+
+view Feed {
+    events: &var event.Reader
+}
+
+Feed : Self {
+    fn halt(self: Self) {
+        self.events.close()
+    }
+    fn done(self: Self) -> bool {
+        self.events.done()
+    }
+}
+
+Stream : Self {
+    pub fn create() -> Stream {
+        Stream {
+            reader: client.Client.create(),
+            events: event.Reader.create(),
+            body: List.filled(Limit.body.raw(), zero),
+            scratch: List.filled(Limit.chunk.raw(), zero),
+            meta: Meta { start: 0, end: 0, status: 0, flags: 0, alert: alert.Code.none.raw() },
+        }
+    }
+    fn reset(self: &var Self) {
+        *self = Stream.create()
+    }
+    fn drop(self: &var Self, error: u8, code: u8) -> Frame {
+        self.meta.flags = port.flag(self.meta.flags, Flag.active.raw(), false)
+        self.meta.alert = code
+        fail(self.meta.status, error, code)
+    }
+    fn opened(self: &var Self, phase: u8) -> Frame {
+        self.meta.status = (Reader { core: &var self.reader }).status()
+        const ready = phase == code.Stage.done.raw()
+        self.meta.flags = port.flag(Flag.active.raw(), Flag.finished.raw(), ready)
+        Frame {
+            stage: event.Stage.more.raw(),
+            status: self.meta.status,
+            error: port.Error.none.raw(),
+            alert: alert.Code.none.raw(),
+            done: false,
+            delay: false,
+        }
+    }
+    fn head(self: &var Self, session: &var pool.Pool, wire: &var port.Wire, due: u64) -> Frame {
+        for turn in 0..Limit.turns.raw() {
+            const got = session.receive(wire, &var self.scratch[..Limit.chunk.raw()], due)
+            early got.error != port.Error.none.raw() => self.drop(got.error, session.alert())
+            early got.count == 0 => self.drop(port.Error.closed.raw(), session.alert())
+            const fed = rest.drain(&self.scratch[..got.count], &var self.body[self.meta.end..Limit.body.raw()], &var self.reader)
+            early fed.error != port.Error.none.raw() => self.drop(fed.error, session.alert())
+            self.meta.end += fed.count
+            const phase = (Reader { core: &var self.reader }).stage()
+            early phase == code.Stage.body.raw() || phase == code.Stage.done.raw() => self.opened(phase)
+        }
+        self.drop(port.Error.wire.raw(), session.alert())
+    }
+    pub fn open(self: &var Self, session: &var pool.Pool, wire: &var port.Wire, item: rest.Request) -> Frame {
+        self.reset()
+        early !session.ready() => fail(0, port.Error.invalid.raw(), alert.Code.none.raw())
+        const plan = request.Plan {
+            method: item.method,
+            target: item.target,
+            host: item.host,
+            headers: item.headers,
+            mode: rest.mode(item.body),
+        }
+        let sender = request.Sender.open(plan, item.body.len().into<u64>())
+        early sender.stage() == code.Stage.failed.raw() => fail(0, port.Error.wire.raw(), alert.Code.none.raw())
+        const head: [u8; 4] = [72, 69, 65, 68]
+        early !(Reader { core: &var self.reader }).arm(text.equal(item.method, &head)) => fail(0, port.Error.wire.raw(), alert.Code.none.raw())
+        const sent = rest.send(session, wire, &var sender, item)
+        early sent != port.Error.none.raw() => fail(0, sent, session.alert())
+        self.head(session, wire, item.due)
+    }
+    fn close(self: &var Self, session: &var pool.Pool) -> Frame {
+        session.mark((Reader { core: &var self.reader }).keep())
+        (Feed { events: &var self.events }).halt()
+        self.meta.flags = Flag.finished.raw()
+        Frame { stage: event.Stage.more.raw(), status: self.meta.status, error: port.Error.none.raw(), alert: alert.Code.none.raw(), done: true, delay: false }
+    }
+    fn ended(self: &var Self, session: &var pool.Pool) -> Frame {
+        const step = (Reader { core: &var self.reader }).shut()
+        session.mark(false)
+        early step.stage == code.Stage.done.raw() => self.close(session)
+        self.drop(port.Error.closed.raw(), session.alert())
+    }
+    fn fill(self: &var Self, session: &var pool.Pool, wire: &var port.Wire, due: u64) -> u8 {
+        shift(&var self.body[..Limit.body.raw()], &var self.meta)
+        const got = session.receive(wire, &var self.scratch[..Limit.chunk.raw()], due)
+        early got.error != port.Error.none.raw() => got.error
+        early got.count == 0 => port.Error.closed.raw()
+        const fed = rest.drain(&self.scratch[..got.count], &var self.body[self.meta.end..Limit.body.raw()], &var self.reader)
+        early fed.error != port.Error.none.raw() => fed.error
+        self.meta.end += fed.count
+        const ready = (Reader { core: &var self.reader }).stage() == code.Stage.done.raw()
+        self.meta.flags = port.flag(self.meta.flags, Flag.finished.raw(), ready)
+        port.Error.none.raw()
+    }
+    fn step(self: &var Self) -> Frame {
+        const parsed = scan(&var self.events, &self.body[..Limit.body.raw()], &var self.meta)
+        early parsed.stage == event.Stage.failed.raw() => self.drop(port.Error.event.raw(), alert.Code.none.raw())
+        early parsed.stage == event.Stage.ready.raw() => Frame {
+            stage: event.Stage.ready.raw(),
+            status: self.meta.status,
+            error: port.Error.none.raw(),
+            alert: alert.Code.none.raw(),
+            done: (Feed { events: &var self.events }).done(),
+            delay: parsed.delay,
+        }
+        Frame { stage: event.Stage.more.raw(), status: self.meta.status, error: port.Error.none.raw(), alert: alert.Code.none.raw(), done: false, delay: false }
+    }
+    pub fn next(self: &var Self, session: &var pool.Pool, wire: &var port.Wire, due: u64) -> Frame {
+        early !token.has(self.meta.flags, Flag.active.raw()) => fail(self.meta.status, port.Error.invalid.raw(), self.meta.alert)
+        for turn in 0..Limit.turns.raw() {
+            const ready = self.step()
+            early ready.stage != event.Stage.more.raw() => ready
+            early token.has(self.meta.flags, Flag.finished.raw()) => self.close(session)
+            const pulled = self.fill(session, wire, due)
+            early pulled == port.Error.closed.raw() => self.ended(session)
+            early pulled != port.Error.none.raw() => self.drop(pulled, session.alert())
+        }
+        self.drop(port.Error.event.raw(), session.alert())
+    }
+    pub fn kind(self: &Self, output: &var [u8]) -> Option<usize> {
+        const events = &self.events
+        events.kind(output)
+    }
+    pub fn data(self: &Self, output: &var [u8]) -> Option<usize> {
+        const events = &self.events
+        events.data(output)
+    }
+    pub fn last(self: &Self, output: &var [u8]) -> Option<usize> {
+        const events = &self.events
+        events.last(output)
+    }
+    pub fn retry(self: &Self) -> Option<u64> {
+        const events = &self.events
+        events.retry()
+    }
+    pub fn header(self: &Self, name: &[u8], output: &var [u8]) -> Option<usize> {
+        const reader = &self.reader
+        reader.find(name, output)
+    }
+    pub fn keep(self: &Self) -> bool {
+        const reader = &self.reader
+        reader.keep()
+    }
+}

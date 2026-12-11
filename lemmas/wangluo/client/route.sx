@@ -1,0 +1,239 @@
+import wangluo.client.port
+import wangluo.endpoint
+import wangluo.name.text
+import wangluo.secure.alert
+import wangluo.wire.token
+
+const scheme: [u8; 8] = [104, 116, 116, 112, 115, 58, 47, 47]
+const limit: u64 = 65535
+
+enum Mark: u8 {
+    space = 32
+    hash = 35
+    slash = 47
+    colon = 58
+    question = 63
+    sign = 64
+    open = 91
+    close = 93
+    high = 126
+}
+
+Mark : Copy {}
+
+enum Jump: u16 {
+    moved = 301
+    found = 302
+    other = 303
+    brief = 307
+    fixed = 308
+}
+
+Jump : Copy {}
+
+pub view Origin {
+    pub host: &[u8]
+    pub port: u16
+}
+
+Origin : Copy {}
+
+pub struct Parts {
+    pub start: usize
+    pub end: usize
+    pub port: u16
+    pub path: usize
+    pub stop: usize
+    pub valid: bool
+}
+
+Parts : Copy {}
+
+pub struct Step {
+    pub written: usize
+    pub error: u8
+    pub valid: bool
+}
+
+Step : Copy {}
+
+view Slice {
+    bytes: &[u8]
+    start: usize
+    end: usize
+}
+
+Slice : Copy {}
+
+fn invalid(valid: bool) -> Parts {
+    Parts { start: 0, end: 0, port: 0, path: 0, stop: 0, valid }
+}
+
+fn clean(bytes: &[u8]) -> bool {
+    for index in 0..bytes.len() {
+        const byte = bytes[index]
+        early byte <= Mark.space.raw() || byte > Mark.high.raw() || byte == Mark.hash.raw() => false
+    }
+    true
+}
+
+fn prefix(bytes: &[u8]) -> bool {
+    early bytes.len() < scheme.len() => false
+    text.equal(&bytes[..scheme.len()], &scheme)
+}
+
+fn split(bytes: &[u8]) -> usize {
+    for index in scheme.len()..bytes.len() {
+        const byte = bytes[index]
+        early byte == Mark.slash.raw() || byte == Mark.question.raw() => index
+    }
+    bytes.len()
+}
+
+fn number(bytes: &[u8]) -> Option<u16> {
+    const parsed = token.parse(bytes, false)?
+    early parsed == 0 || parsed > limit => Option.none
+    Option.some(parsed.as<u16>())
+}
+
+Slice : Self {
+    fn find(self: Self, mark: u8) -> Option<usize> {
+        for index in self.start..self.end {
+            early self.bytes[index] == mark => Option.some(index)
+        }
+        Option.none
+    }
+    fn has(self: Self, mark: u8) -> bool {
+        for index in self.start..self.end {
+            early self.bytes[index] == mark => true
+        }
+        false
+    }
+    fn build(self: Self, left: usize, right: usize, value: u16) -> Parts {
+        Parts { start: left, end: right, port: value, path: self.end, stop: self.bytes.len(), valid: true }
+    }
+    fn numbered(self: Self, left: usize, right: usize, at: usize) -> Parts {
+        switch number(&self.bytes[at..self.end]) {
+            Option.some(value) => self.build(left, right, value)
+            Option.none => invalid(false)
+        }
+    }
+    fn bracket(self: Self) -> Parts {
+        const inner = Slice { start: self.start + 1, ..self }
+        const right = switch inner.find(Mark.close.raw()) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early right == 0 => invalid(false)
+        early !token.host(&self.bytes[self.start + 1..right], false) => invalid(false)
+        const after = right + 1
+        early after == self.end => self.build(self.start + 1, right, endpoint.secure)
+        early self.bytes[after] != Mark.colon.raw() => invalid(false)
+        self.numbered(self.start + 1, right, after + 1)
+    }
+    fn bare(self: Self) -> Parts {
+        early !token.host(&self.bytes[self.start..self.end], false) => invalid(false)
+        self.build(self.start, self.end, endpoint.secure)
+    }
+    fn plain(self: Self) -> Parts {
+        const cut = switch self.find(Mark.colon.raw()) {
+            Option.some(at) => at
+            Option.none => self.end
+        }
+        early cut == self.end => self.bare()
+        early !token.host(&self.bytes[self.start..cut], false) => invalid(false)
+        self.numbered(self.start, cut, cut + 1)
+    }
+}
+
+pub fn parse(raw: &[u8]) -> Parts {
+    early !clean(raw) || !prefix(raw) => invalid(false)
+    const start = scheme.len()
+    const end = split(raw)
+    early end <= start => invalid(false)
+    const view = Slice { bytes: raw, start, end }
+    early view.has(Mark.sign.raw()) => invalid(false)
+    early raw[start] == Mark.open.raw() => view.bracket()
+    view.plain()
+}
+
+pub fn same(left: Origin, right: Origin) -> bool {
+    left.port == right.port && text.equal(left.host, right.host)
+}
+
+pub fn redirect(status: u16) -> bool {
+    const low = status == Jump.moved.raw() || status == Jump.found.raw() || status == Jump.other.raw()
+    const high = status == Jump.brief.raw() || status == Jump.fixed.raw()
+    low || high
+}
+
+view Output {
+    data: &var [u8]
+}
+
+Output : Self {
+    fn copy(self: &var Self, source: &[u8]) -> Step {
+        early self.data.len() < source.len() => Step { written: 0, error: port.Error.space.raw(), valid: false }
+        alert.copy(source, &var self.data[..source.len()])
+        Step { written: source.len(), error: port.Error.none.raw(), valid: true }
+    }
+    fn rooted(self: &var Self, location: &[u8]) -> Step {
+        early location.len() >= 2 && location[1] == Mark.slash.raw() => Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+        self.copy(location)
+    }
+    fn relative(self: &var Self, location: &[u8]) -> Step {
+        early !clean(location) => Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+        early location[0] == Mark.slash.raw() => self.rooted(location)
+        early location[0] != Mark.question.raw() => Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+        early self.data.len() < location.len() + 1 => Step { written: 0, error: port.Error.space.raw(), valid: false }
+        self.data[0] = Mark.slash.raw()
+        alert.copy(location, &var self.data[1..location.len() + 1])
+        Step { written: location.len() + 1, error: port.Error.none.raw(), valid: true }
+    }
+    fn root(self: &var Self) -> Step {
+        const mark: [u8; 1] = [Mark.slash.raw()]
+        self.copy(&mark)
+    }
+    fn direct(self: &var Self, host: &[u8]) -> Option<usize> {
+        alert.copy(host, &var self.data[..host.len()])
+        Option.some(host.len())
+    }
+    fn write(self: &var Self, host: &[u8], wide: bool) -> Option<usize> {
+        const extra = token.one(wide) * 2
+        early self.data.len() < host.len() + extra => Option.none
+        early !wide => self.direct(host)
+        self.data[0] = Mark.open.raw()
+        alert.copy(host, &var self.data[1..host.len() + 1])
+        self.data[host.len() + 1] = Mark.close.raw()
+        Option.some(host.len() + 2)
+    }
+}
+
+pub fn target(base: Origin, location: &[u8], output: &var [u8]) -> Step {
+    const range = token.trim(location)
+    const slice = &location[range.start..range.end]
+    early slice.len() == 0 => Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+    let sink = Output { data: output }
+    early slice[0] == Mark.slash.raw() || slice[0] == Mark.question.raw() => sink.relative(slice)
+    const parsed = parse(slice)
+    early !parsed.valid => Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+    const next = Origin { host: &slice[parsed.start..parsed.end], port: parsed.port }
+    early !same(base, next) => Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+    early parsed.path == parsed.stop => sink.root()
+    early slice[parsed.path] == Mark.question.raw() => sink.relative(&slice[parsed.path..parsed.stop])
+    sink.copy(&slice[parsed.path..parsed.stop])
+}
+
+pub fn header(host: &[u8], value: u16, output: &var [u8]) -> Option<usize> {
+    early !token.host(host, false) => Option.none
+    const wide = (Slice { bytes: host, start: 0, end: host.len() }).has(Mark.colon.raw())
+    let sink = Output { data: output }
+    const at = sink.write(host, wide)?
+    early value == endpoint.secure => Option.some(at)
+    let raw: [u8; 8] = [0; 8]
+    const width = token.number(value.into<u64>(), &var raw)?
+    early output.len() - at < width + 1 => Option.none
+    output[at] = Mark.colon.raw()
+    alert.copy(&raw[..width], &var output[at + 1..at + 1 + width])
+    Option.some(at + 1 + width)
+}

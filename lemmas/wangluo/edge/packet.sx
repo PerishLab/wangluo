@@ -1,0 +1,117 @@
+import net
+import wangluo.client.port
+import wangluo.edge.socket
+
+enum Limit: usize {
+    turns = 64
+    prefix = 2
+    maximum = 4096
+}
+
+Limit : Copy {}
+
+enum Mask: usize {
+    byte = 255
+    shift = 8
+}
+
+Mask : Copy {}
+
+pub struct Dialer {
+    ready: u8
+}
+
+Dialer : Copy {}
+
+view Link {
+    handle: &var net.Socket
+}
+
+fn finish(handle: net.Socket, result: port.Outcome) -> port.Outcome {
+    const shut = net.close(handle)
+    switch shut {
+        Result.ok(done) => result
+        Result.err(fault) => result
+    }
+}
+
+Link : Self {
+    fn send(self: Self, source: &[u8], due: u64) -> u8 {
+        let at: usize = 0
+        for turn in 0..Limit.turns.raw() {
+            early at >= source.len() => port.Error.none.raw()
+            const wrote = (socket.Handle { socket: self.handle }).write(&source[at..], due)
+            early wrote.error != port.Error.none.raw() => wrote.error
+            early wrote.count == 0 => port.Error.closed.raw()
+            at += wrote.count
+        }
+        port.Error.closed.raw()
+    }
+    fn exact(self: Self, target: &var [u8], due: u64) -> port.Outcome {
+        let at: usize = 0
+        for turn in 0..Limit.turns.raw() {
+            early at >= target.len() => port.good(at)
+            const got = (socket.Handle { socket: self.handle }).read(&var target[at..], due)
+            early got.error != port.Error.none.raw() => got
+            early got.count == 0 => port.fail(port.Error.closed.raw())
+            at += got.count
+        }
+        port.fail(port.Error.closed.raw())
+    }
+    fn gram(self: Self, query: port.Query, reply: &var [u8]) -> port.Outcome {
+        const sent = self.send(query.request, query.due)
+        early sent != port.Error.none.raw() => port.fail(sent)
+        (socket.Handle { socket: self.handle }).read(reply, query.due)
+    }
+    fn frame(self: Self, query: port.Query, reply: &var [u8]) -> port.Outcome {
+        early query.request.len() == 0 || query.request.len() > Limit.maximum.raw() => port.fail(port.Error.resolve.raw())
+        let head: [u8; 2] = [0; 2]
+        head[0] = (query.request.len() >> Mask.shift.raw()).as<u8>()
+        head[1] = (query.request.len() & Mask.byte.raw()).as<u8>()
+        const first = self.send(&head, query.due)
+        early first != port.Error.none.raw() => port.fail(first)
+        const second = self.send(query.request, query.due)
+        early second != port.Error.none.raw() => port.fail(second)
+        let size: [u8; 2] = [0; 2]
+        const got = self.exact(&var size, query.due)
+        early got.error != port.Error.none.raw() => got
+        const need = (size[0].into<usize>() << Mask.shift.raw()) | size[1].into<usize>()
+        early need == 0 || need > reply.len() => port.fail(port.Error.space.raw())
+        self.exact(&var reply[..need], query.due)
+    }
+    fn step(self: Self, query: port.Query, reply: &var [u8]) -> port.Outcome {
+        early query.stream => self.frame(query, reply)
+        self.gram(query, reply)
+    }
+}
+
+fn run(query: port.Query, reply: &var [u8]) -> port.Outcome {
+    let raw: [u8; 18] = [0; 18]
+    const width = socket.encode(query.peer, &var raw)
+    early width == 0 => port.fail(port.Error.resolve.raw())
+    const kind = socket.kind(query.peer, !query.stream)
+    switch net.open(kind) {
+        Result.ok(opened) => {
+            let handle = opened
+            const linked = (socket.Handle { socket: &var handle }).connect(&raw[..width], query.due)
+            early linked != port.Error.none.raw() => finish(handle, port.fail(linked))
+            const got = (Link { handle: &var handle }).step(query, reply)
+            finish(handle, got)
+        }
+        Result.err(fault) => port.fail(socket.map(fault, port.Error.resolve.raw()))
+    }
+}
+
+Dialer : Self {
+    pub fn open(active: bool) -> Dialer {
+        early active => Dialer { ready: 1 }
+        Dialer { ready: 0 }
+    }
+}
+
+Dialer : port.Packet {
+    fn exchange(self: &var Dialer, query: port.Query, reply: &var [u8]) -> port.Outcome {
+        early self.ready == 0 => port.fail(port.Error.invalid.raw())
+        run(query, reply)
+    }
+}

@@ -1,0 +1,161 @@
+import wangluo.client.{channel, port, route}
+import wangluo.secure.alert
+import wangluo.trust.chain
+import wangluo.wire.token
+
+const limit: usize = 256
+const zero: u8 = 0
+
+enum Flag: u8 {
+    open = 1
+    keep = 2
+    reused = 4
+}
+
+Flag : Copy {}
+
+pub view Dial {
+    pub host: &[u8]
+    pub address: port.Address
+    pub protocol: &[u8]
+    pub roots: chain.Bundle
+    pub due: u64
+}
+
+Dial : Copy {}
+
+struct Meta {
+    used: usize
+    port: u16
+    uses: u64
+    flags: u8
+}
+
+pub struct Pool {
+    meta: Meta
+    host: List<u8>
+    channel: channel.Channel
+}
+
+view Live {
+    channel: &var channel.Channel
+}
+
+Live : Self {
+    fn start(self: Self, wire: &var port.Wire, meter: &var port.Meter, policy: channel.Policy) -> u8 {
+        self.channel.open(wire, meter, policy)
+    }
+    fn push(self: Self, wire: &var port.Wire, data: &[u8], due: u64) -> u8 {
+        self.channel.send(wire, data, due)
+    }
+    fn pull(self: Self, wire: &var port.Wire, output: &var [u8], due: u64) -> port.Outcome {
+        self.channel.receive(wire, output, due)
+    }
+    fn shut(self: Self, wire: &var port.Wire, due: u64) {
+        self.channel.finish(wire, due)
+    }
+}
+
+fn live(item: &channel.Channel) -> bool {
+    item.ready()
+}
+
+Pool : Self {
+    pub fn create() -> Pool {
+        Pool {
+            meta: Meta { used: 0, port: 0, uses: 0, flags: 0 },
+            host: List.filled(limit, zero),
+            channel: channel.Channel.create(),
+        }
+    }
+    pub fn match(self: &Self, origin: route.Origin) -> bool {
+        const open = token.has(self.meta.flags, Flag.open.raw())
+        const keep = token.has(self.meta.flags, Flag.keep.raw())
+        early !open || !keep || !live(&self.channel) => false
+        const current = route.Origin { host: &self.host[..self.meta.used], port: self.meta.port }
+        route.same(current, origin)
+    }
+    pub fn reuse(self: &var Self, origin: route.Origin) -> bool {
+        early !self.match(origin) => false
+        self.meta.flags = self.meta.flags | Flag.reused.raw()
+        self.meta.uses += 1
+        true
+    }
+    fn reset(self: &var Self, wire: &var port.Wire, due: u64) {
+        early !token.has(self.meta.flags, Flag.open.raw())
+        self.close(wire, due)
+    }
+    fn store(self: &var Self, host: &[u8], number: u16) {
+        alert.copy(host, &var self.host[..host.len()])
+        self.meta.used = host.len()
+        self.meta.port = number
+        self.meta.flags = Flag.open.raw() | Flag.keep.raw()
+        self.meta.uses += 1
+    }
+    pub fn connect(self: &var Self, wire: &var port.Wire, meter: &var port.Meter, dial: Dial) -> u8 {
+        early dial.host.len() == 0 || dial.host.len() > limit || dial.address.port == 0 => port.Error.invalid.raw()
+        const origin = route.Origin { host: dial.host, port: dial.address.port }
+        early self.reuse(origin) => port.Error.none.raw()
+        self.reset(wire, dial.due)
+        const linked = wire.connect(dial.address, dial.due)
+        early linked != port.Error.none.raw() => linked
+        const policy = channel.Policy { host: dial.host, protocol: dial.protocol, roots: dial.roots, due: dial.due }
+        const opened = (Live { channel: &var self.channel }).start(wire, meter, policy)
+        early opened != port.Error.none.raw() => opened
+        self.store(dial.host, dial.address.port)
+        port.Error.none.raw()
+    }
+    pub fn send(self: &var Self, wire: &var port.Wire, data: &[u8], due: u64) -> u8 {
+        const sent = (Live { channel: &var self.channel }).push(wire, data, due)
+        early sent == port.Error.none.raw() => sent
+        self.meta.flags = 0
+        sent
+    }
+    pub fn receive(self: &var Self, wire: &var port.Wire, output: &var [u8], due: u64) -> port.Outcome {
+        const got = (Live { channel: &var self.channel }).pull(wire, output, due)
+        early got.error == port.Error.none.raw() => got
+        self.meta.flags = 0
+        got
+    }
+    pub fn mark(self: &var Self, keep: bool) {
+        self.meta.flags = port.flag(self.meta.flags, Flag.keep.raw(), keep && live(&self.channel))
+    }
+    pub fn close(self: &var Self, wire: &var port.Wire, due: u64) {
+        (Live { channel: &var self.channel }).shut(wire, due)
+        self.meta.used = 0
+        self.meta.port = 0
+        self.meta.flags = 0
+    }
+    pub fn origin(self: &Self) -> route.Origin {
+        route.Origin { host: &self.host[..self.meta.used], port: self.meta.port }
+    }
+    pub fn host(self: &Self, output: &var [u8]) -> Option<usize> {
+        early !token.has(self.meta.flags, Flag.open.raw()) || output.len() < self.meta.used => Option.none
+        alert.copy(&self.host[..self.meta.used], &var output[..self.meta.used])
+        Option.some(self.meta.used)
+    }
+    pub fn port(self: &Self) -> u16 {
+        self.meta.port
+    }
+    pub fn reused(self: &Self) -> bool {
+        token.has(self.meta.flags, Flag.reused.raw())
+    }
+    pub fn uses(self: &Self) -> u64 {
+        self.meta.uses
+    }
+    pub fn ready(self: &Self) -> bool {
+        token.has(self.meta.flags, Flag.open.raw()) && live(&self.channel)
+    }
+    pub fn alert(self: &Self) -> u8 {
+        const active = &self.channel
+        active.alert()
+    }
+    pub fn error(self: &Self) -> u8 {
+        const active = &self.channel
+        active.error()
+    }
+    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+        const active = &self.channel
+        active.protocol(output)
+    }
+}

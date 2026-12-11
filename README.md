@@ -96,3 +96,32 @@
 | `object.order` | S3 / R2 路径风格与虚拟主机风格 `Route` 寻址，以及串联 `wangluo.wire.request` 的 `GET` / `HEAD` / Create-Only `PUT`（强制注入并签入 `If-None-Match: *` 与 `Content-Length`）请求构建器 |
 | `object.response` | 响应确定性分类（`200/201/204/206` 成功、`404` 缺失、`409/412` CAS 冲突、`401/403` 鉴权拒绝、`429/5xx` 限流/瞬态错误、畸形帧拒绝）及 `ETag` / `Content-Length` 提取 |
 | `object.session` | 串联 `wangluo.wire` 的端到端 Sans-I/O S3 / R2 会话状态机（`HEAD` 带 `Content-Length` 零阻塞收束、Create-Only `PUT` 定长流式写出、分片响应解析与 Keep-Alive 连接复用） |
+
+### `client/`（N6 零宿主可注入传输编排与高层客户端门面）
+
+保持零宿主能力导入（不触碰 `net` / `clock` / `entropy` / `fs`，可在 `simplex specs` 零能力沙箱中以内存双工通道端到端验证），将 N1–N5 串联为统一的全栈 HTTPS REST / JSON、HTTPS SSE 流式事件与 S3 / R2 SigV4 客户端门面。
+
+| 模块 | 契约 |
+| --- | --- |
+| `client.port` | 统一错误码 `Error`、地址与读写结果模型，以及可注入接口 `Wire`（字节流）、`Packet`（UDP/TCP DNS 报文）与 `Meter`（墙钟/单调钟/熵源）和 UTC 纪元秒到 `YYYYMMDDTHHMMSSZ` 转换 |
+| `client.resolve` | 串联 `wangluo.name` 的有界域名解析编排器（裸 IP 直连、`/etc/hosts` 优先、UDP/TCP DNS 查询与 CNAME/A/AAAA 有界解析及截止期收敛） |
+| `client.route` | 严格 `https://` URL 解析、`Origin` 同源比对、有界重定向目标校验（物理阻断 `http://` 降级、跨源、跨端口、用户信息 `@` 与片段）及 `Host` 首部格式化 |
+| `client.channel` | 基于 `wangluo.secure.client` 与 `List<u8>` 队列的唯 TLS 1.3 加密通道（显式注入 `Meter` 熵源与墙钟、零豁免证书验链、`close_notify` 优雅关闭与异常擦除） |
+| `client.pool` | 面向同源 HTTPS 会话的 Keep-Alive 连接复用池 `Pool`（同源与协议允许保活时零重连复用，记录复用次数与告警/错误状态） |
+| `client.rest` | 通用 HTTPS REST / JSON 客户端门面 `Agent`（支持 `GET`/`POST`/`PATCH`/`PUT`/`DELETE`、自定义请求头、分块响应与 5 跳有界同源重定向及 `303` 转 `GET`） |
+| `client.stream` | 通用 HTTPS SSE 流式事件门面 `Stream`（在 TLS 1.3 + HTTP/1.1 分块流上增量拉取 `event` / `data` / `id` / `retry` 与 `[DONE]`，直接支撑大模型流式外呼） |
+| `client.object` | S3 / R2 SigV4 在线对象存储门面 `Store`（在 TLS 1.3 通道上驱动 `GET` / `HEAD` 与 Create-Only `PUT`，精确返回载荷、`ETag` 或 `404` / `412` CAS 状态） |
+
+### `edge/`（N6 三端非阻塞宿主 Socket Reactor 边缘接线）
+
+全仓唯一导入内建宿主能力（`net`、`clock`、`entropy`、`fs`）的最外层边缘适配子目录，面向 Linux（零 `libc` 直连系统调用）、Windows（`ws2_32` / `bcrypt`）与 macOS（`libSystem`）提供真实在线接线。
+
+| 模块 | 契约 |
+| --- | --- |
+| `edge.meter` | 基于 `clock.wall` / `clock.steady` / `entropy.fill` 的宿主时钟与 CSPRNG 熵源适配器 `Meter`（单调截止期换算与 `clock.pause` 辅助） |
+| `edge.file` | 基于 `fs.open` / `fs.read` / `fs.close` 的有界配置文件读取器，负责加载并解析 `/etc/hosts` 与 `/etc/resolv.conf` |
+| `edge.socket` | IPv4（6 字节）/ IPv6（18 字节）端点编码、`Fault` 映射、基于 `net.open`/`connect`/`read`/`write`/`poll`/`close`（单窗 `<= 8192B`、`Fault.busy` 轮询重试）的非阻塞 TCP `Stream` 及异步 `net.arm` / `net.wait` 钩子 |
+| `edge.packet` | 基于 `net` 的真实 UDP（`Kind.packet`/`Kind.gram`）与 TCP（`Kind.stream`/`Kind.wide` 2 字节大端长度前缀）DNS 报文收发器 `Dialer` |
+| `edge.session` | 开箱即用的三端在线安全传输会话 `Session`（串联 `edge.{file,meter,packet,socket}` 与 `client.{resolve,pool}`，完成 DNS 解析、非阻塞 TCP、OS 熵源与墙钟注入及零豁免 TLS 1.3 握手，退出或异常时发送 `close_notify`、擦除密钥并关闭 OS 套接字） |
+| `edge.client` | 基于 `edge.session.Session` 的三端在线 HTTPS REST / JSON（`Agent`）与 HTTPS SSE 流式事件（`Stream`）高层客户端门面 |
+| `edge.store` | 基于 `edge.session.Session` 的三端在线 S3 / R2 SigV4 对象存取（`Store`）高层客户端门面 |
