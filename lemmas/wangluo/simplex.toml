@@ -3,7 +3,7 @@ schema = "simplex.lemma/v1"
 [lemma]
 scope = "perish"
 name = "wangluo"
-version = "0.1.0"
+version = "0.2.0"
 channel = "stable"
 
 [dependencies]
