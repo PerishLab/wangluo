@@ -1,5 +1,5 @@
 import wangluo.object.mark
-import wangluo.wire.{client, code, token}
+import wangluo.wire.{code, http, token}
 
 enum Status: u16 {
     good = 200
@@ -55,7 +55,7 @@ pub fn classify(status: u16) -> u8 {
     mark.Class.other.raw()
 }
 
-pub fn tag(node: &client.Client, output: &var [u8]) -> Option<usize> {
+pub fn tag(node: &http.Client, output: &var [u8]) -> Option<usize> {
     const key: [u8; 4] = [101, 116, 97, 103]
     node.find(&key, output)
 }
@@ -64,7 +64,7 @@ fn build(status: u16, length: u64, sized: bool, reuse: bool) -> Meta {
     Meta { status, class: classify(status), length, sized, reuse, fault: mark.Fault.none.raw() }
 }
 
-pub fn inspect(node: &client.Client) -> Meta {
+pub fn inspect(node: &http.Client) -> Meta {
     early node.stage() == code.Stage.failed.raw() => Meta {
         status: 0,
         class: mark.Class.fault.raw(),

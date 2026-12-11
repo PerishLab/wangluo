@@ -17,7 +17,7 @@ Flag : Copy {}
 
 pub view Input {
     pub host: &[u8]
-    pub protocol: &[u8]
+    pub alpn: &[u8]
     pub nonce: &[u8]
     pub secret: &[u8]
     pub session: &[u8]
@@ -113,10 +113,10 @@ Writer : Self {
         self.at += data.len()
         true
     }
-    fn name(self: &var Self, host: &[u8], output: &var [u8]) -> bool {
+    fn sni(self: &var Self, host: &[u8], output: &var [u8]) -> bool {
         early !domain(host) => true
         const size = host.len()
-        early !self.pair(alert.Field.name.raw(), output) => false
+        early !self.pair(alert.Field.sni.raw(), output) => false
         early !self.pair((size + 5).as<u16>(), output) => false
         early !self.pair((size + 3).as<u16>(), output) => false
         early !self.byte(0, output) => false
@@ -133,9 +133,9 @@ Writer : Self {
         early !self.bytes(&versions, output) => false
         self.bytes(&modes, output)
     }
-    fn protocol(self: &var Self, list: &[u8], output: &var [u8]) -> bool {
+    fn alpn(self: &var Self, list: &[u8], output: &var [u8]) -> bool {
         early list.len() == 0 => true
-        early !self.pair(alert.Field.protocol.raw(), output) => false
+        early !self.pair(alert.Field.alpn.raw(), output) => false
         early !self.pair((list.len() + 2).as<u16>(), output) => false
         early !self.pair(list.len().as<u16>(), output) => false
         self.bytes(list, output)
@@ -166,7 +166,7 @@ Writer : Self {
 pub fn build(input: Input, send: bool, output: &var [u8]) -> usize {
     early input.nonce.len() != 32 || input.session.len() > 32 => 0
     early send && input.secret.len() != 32 => 0
-    early input.token.len() > limit || !valid(input.protocol) => 0
+    early input.token.len() > limit || !valid(input.alpn) => 0
     let writer = Writer { at: 4 }
     early output.len() < 64 => 0
     early !writer.pair(alert.Version.prior.raw(), output) => 0
@@ -180,9 +180,9 @@ pub fn build(input: Input, send: bool, output: &var [u8]) -> usize {
     const mark = writer.at
     early !writer.pair(0, output) => 0
     const start = writer.at
-    early !writer.name(input.host, output) => 0
+    early !writer.sni(input.host, output) => 0
     early !writer.fixed(output) => 0
-    early !writer.protocol(input.protocol, output) => 0
+    early !writer.alpn(input.alpn, output) => 0
     early !writer.token(input.token, output) => 0
     early !writer.share(input.secret, send, output) => 0
     const span = writer.at - start

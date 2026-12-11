@@ -1,4 +1,4 @@
-import wangluo.name.{answer, book, head, host, label, query, reply, text}
+import wangluo.name.{answer, book, dns, head, host, label, reply, text}
 
 pub enum Step {
     found
@@ -38,7 +38,7 @@ pub view Engine {
     pub table: host.Table
     pub book: book.Book
     pub tag: u16
-    pub want: query.Kind
+    pub want: dns.Kind
     pub step: Step
     pub cause: Cause
 }
@@ -63,8 +63,8 @@ fn dots(name: &[u8]) -> usize {
     count
 }
 
-fn family(kind: query.Kind) -> text.Family {
-    early kind == query.Kind.six => text.Family.six
+fn family(kind: dns.Kind) -> text.Family {
+    early kind == dns.Kind.six => text.Family.six
     text.Family.four
 }
 
@@ -162,14 +162,14 @@ Engine : Self {
         early !store.note() => self.fail(Cause.refuse)
         self.candidate(store)
     }
-    pub fn start(self: &var Self, store: &var Store, name: &[u8], kind: query.Kind) -> Step {
+    pub fn start(self: &var Self, store: &var Store, name: &[u8], kind: dns.Kind) -> Step {
         self.want = kind
         self.cause = Cause.none
         store.route.next = 0
         store.tail = 0
         early name.len() == 0 || !store.put(name) => self.fail(Cause.refuse)
-        early kind == query.Kind.alias => self.begin(store)
-        early kind == query.Kind.other => self.fail(Cause.refuse)
+        early kind == dns.Kind.alias => self.begin(store)
+        early kind == dns.Kind.other => self.fail(Cause.refuse)
         const table = self.table
         switch table.match(name, Option.some(family(kind))) {
             Option.some(row) => self.save(store, row.host, Step.found)
@@ -185,7 +185,7 @@ Engine : Self {
     }
     pub fn packet(self: &Self, store: &Store, out: &var [u8]) -> Option<usize> {
         early !self.active() => Option.none
-        const item = query.Query { tag: self.tag, kind: self.want, name: &store.name[..store.used] }
+        const item = dns.Query { tag: self.tag, kind: self.want, name: &store.name[..store.used] }
         early store.route.stream != 0 => item.stream(out)
         item.wire(out)
     }
@@ -239,9 +239,9 @@ Engine : Self {
                 Option.some(record) => record
                 Option.none => break
             }
-            early row.slot.kind != query.Kind.alias => self.save(store, answer.address(row.slot), Step.done)
+            early row.slot.kind != dns.Kind.alias => self.save(store, answer.address(row.slot), Step.done)
             early !store.adopt(&buffer[row.alias.start..row.alias.end]) => self.broken(store)
-            early self.want == query.Kind.alias => self.finish()
+            early self.want == dns.Kind.alias => self.finish()
             moved = true
         }
         early moved => self.follow(store)

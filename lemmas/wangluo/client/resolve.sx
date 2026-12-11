@@ -1,6 +1,6 @@
 import wangluo.client.port
 import wangluo.endpoint
-import wangluo.name.{answer, book, host, label, query, seek, text}
+import wangluo.name.{answer, book, dns, host, label, seek, text}
 
 const packet: usize = 4096
 const turns: usize = 64
@@ -25,7 +25,7 @@ Result : Copy {}
 view Task {
     plan: Plan
     target: &[u8]
-    kind: query.Kind
+    kind: dns.Kind
 }
 
 Task : Copy {}
@@ -158,9 +158,9 @@ Pump : Self {
 
 fn search(plan: Plan, channel: &var port.Packet, meter: &var port.Meter, name: &[u8]) -> Result {
     let pump = Pump.create()
-    const first = pump.run(Task { plan, target: name, kind: query.Kind.four }, channel, meter)
+    const first = pump.run(Task { plan, target: name, kind: dns.Kind.four }, channel, meter)
     early first.error == port.Error.none.raw() || first.error == port.Error.expired.raw() => first
-    pump.run(Task { plan, target: name, kind: query.Kind.six }, channel, meter)
+    pump.run(Task { plan, target: name, kind: dns.Kind.six }, channel, meter)
 }
 
 pub fn find(plan: Plan, channel: &var port.Packet, meter: &var port.Meter, name: &[u8]) -> Result {

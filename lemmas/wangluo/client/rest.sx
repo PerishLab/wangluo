@@ -1,7 +1,7 @@
-import wangluo.client.{pool, port, route}
+import wangluo.client.{pool, port, uri}
 import wangluo.name.text
 import wangluo.secure.alert
-import wangluo.wire.{client, code, request}
+import wangluo.wire.{code, http, request}
 
 enum Limit: usize {
     chunk = 4096
@@ -43,7 +43,7 @@ pub struct Reply {
 Reply : Copy {}
 
 pub struct Agent {
-    reader: client.Client
+    reader: http.Client
     scratch: List<u8>
 }
 
@@ -80,7 +80,7 @@ pub fn send(session: &var pool.Pool, wire: &var port.Wire, sender: &var request.
     port.Error.wire.raw()
 }
 
-pub fn drain(data: &[u8], output: &var [u8], reader: &var client.Client) -> port.Outcome {
+pub fn drain(data: &[u8], output: &var [u8], reader: &var http.Client) -> port.Outcome {
     let at: usize = 0
     let wrote: usize = 0
     for turn in 0..Limit.turns.raw() {
@@ -95,7 +95,7 @@ pub fn drain(data: &[u8], output: &var [u8], reader: &var client.Client) -> port
     port.fail(port.Error.wire.raw())
 }
 
-fn finish(session: &var pool.Pool, reader: &client.Client, written: usize, hops: u8) -> Reply {
+fn finish(session: &var pool.Pool, reader: &http.Client, written: usize, hops: u8) -> Reply {
     const reuse = reader.keep()
     session.mark(reuse)
     Reply {
@@ -108,7 +108,7 @@ fn finish(session: &var pool.Pool, reader: &client.Client, written: usize, hops:
     }
 }
 
-fn ended(session: &var pool.Pool, reader: &var client.Client, written: usize, hops: u8) -> Reply {
+fn ended(session: &var pool.Pool, reader: &var http.Client, written: usize, hops: u8) -> Reply {
     const step = reader.close()
     session.mark(false)
     early step.stage == code.Stage.done.raw() => Reply {
@@ -128,7 +128,7 @@ fn select(flag: bool, left: &[u8], right: &[u8]) -> &[u8] {
 }
 
 view Reader {
-    core: &var client.Client
+    core: &var http.Client
 }
 
 Reader : Self {
@@ -148,7 +148,7 @@ fn bare(method: &[u8]) -> bool {
 Agent : Self {
     pub fn create() -> Agent {
         Agent {
-            reader: client.Client.create(),
+            reader: http.Client.create(),
             scratch: List.filled(Limit.chunk.raw(), zero),
         }
     }
@@ -186,22 +186,22 @@ Agent : Self {
         early sent != port.Error.none.raw() => fail(sent, sink.pool.alert(), 0)
         self.read(wire, item.due, sink)
     }
-    fn redirect(self: &Self, active: &pool.Pool, output: &var [u8]) -> route.Step {
+    fn redirect(self: &Self, active: &pool.Pool, output: &var [u8]) -> uri.Step {
         const key: [u8; 8] = [108, 111, 99, 97, 116, 105, 111, 110]
         let raw = List.filled(Limit.path.raw(), zero)
         const width = switch self.header(&key, &var raw[..Limit.path.raw()]) {
             Option.some(found) => found
             Option.none => 0
         }
-        early width == 0 => route.Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+        early width == 0 => uri.Step { written: 0, error: port.Error.redirect.raw(), valid: false }
         let base = List.filled(256, zero)
         const size = switch active.host(&var base[..256]) {
             Option.some(found) => found
             Option.none => 0
         }
-        early size == 0 => route.Step { written: 0, error: port.Error.redirect.raw(), valid: false }
-        const origin = route.Origin { host: &base[..size], port: active.port() }
-        route.target(origin, &raw[..width], output)
+        early size == 0 => uri.Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+        const origin = uri.Origin { host: &base[..size], port: active.port() }
+        uri.target(origin, &raw[..width], output)
     }
     pub fn follow(self: &var Self, wire: &var port.Wire, item: Request, sink: &var Sink) -> Reply {
         const get: [u8; 3] = [71, 69, 84]
@@ -218,7 +218,7 @@ Agent : Self {
                 ..item
             }, sink)
             early reply.error != port.Error.none.raw() => Reply { hops, ..reply }
-            early !route.redirect(reply.status) => Reply { hops, ..reply }
+            early !uri.redirect(reply.status) => Reply { hops, ..reply }
             early turn >= Limit.hops.raw() => fail(port.Error.redirect.raw(), alert.Code.none.raw(), hops)
             early !reply.reuse => fail(port.Error.closed.raw(), alert.Code.none.raw(), hops)
             const step = self.redirect(sink.pool, &var target[..Limit.path.raw()])
@@ -233,7 +233,7 @@ Agent : Self {
         const reader = &self.reader
         reader.find(name, output)
     }
-    pub fn status(self: &Self) -> client.Status {
+    pub fn status(self: &Self) -> http.Status {
         const reader = &self.reader
         reader.status()
     }

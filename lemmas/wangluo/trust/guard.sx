@@ -1,6 +1,6 @@
 import wangluo.endpoint
 import wangluo.name.text
-import wangluo.trust.{extend, frame}
+import wangluo.trust.{der, extend}
 
 const limit: usize = 255
 const segment: usize = 63
@@ -116,15 +116,15 @@ fn six(raw: &[u8], target: endpoint.Six) -> bool {
     true
 }
 
-fn address(data: &[u8], names: frame.Span, target: text.Host) -> bool {
-    let reader = frame.Reader.range(data, names)
+fn address(data: &[u8], san: der.Span, target: text.Host) -> bool {
+    let reader = der.Reader.range(data, san)
     loop {
         early reader.done() => break false
         const item = switch reader.next() {
             Option.some(found) => found
             Option.none => break false
         }
-        early item.tag != frame.Tag.address.raw() => continue
+        early item.tag != der.Tag.address.raw() => continue
         const raw = &data[item.body.start..item.body.end]
         const hit = switch target.family {
             text.Family.four => four(raw, target.four)
@@ -141,26 +141,26 @@ fn has(bytes: &[u8], mark: u8) -> bool {
     false
 }
 
-fn domain(data: &[u8], names: frame.Span, target: Target) -> bool {
+fn domain(data: &[u8], san: der.Span, target: Target) -> bool {
     early !valid(target.bytes, true) => false
-    let reader = frame.Reader.range(data, names)
+    let reader = der.Reader.range(data, san)
     loop {
         early reader.done() => break false
         const item = switch reader.next() {
             Option.some(found) => found
             Option.none => break false
         }
-        early item.tag != frame.Tag.host.raw() => continue
+        early item.tag != der.Tag.host.raw() => continue
         const pattern = &data[item.body.start..item.body.end]
         early target.compare(pattern) => break true
     }
 }
 
 pub fn host(data: &[u8], detail: extend.Summary, target: &[u8]) -> bool {
-    early !detail.has(extend.Flag.names) => false
+    early !detail.has(extend.Flag.san) => false
     const source = text.Source { bytes: target }
     switch source.host() {
-        Option.some(found) => address(data, detail.names, found)
-        Option.none => domain(data, detail.names, Target { bytes: target })
+        Option.some(found) => address(data, detail.san, found)
+        Option.none => domain(data, detail.san, Target { bytes: target })
     }
 }

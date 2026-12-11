@@ -1,4 +1,4 @@
-import wangluo.client.{pool, port, resolve, route}
+import wangluo.client.{pool, port, resolve, uri}
 import wangluo.edge.{file, meter, packet, socket}
 import wangluo.endpoint
 import wangluo.name.{book, host, text}
@@ -24,7 +24,7 @@ const zero: u8 = 0
 pub view Link {
     pub host: &[u8]
     pub port: u16
-    pub protocol: &[u8]
+    pub alpn: &[u8]
     pub roots: chain.Bundle
     pub due: u64
 }
@@ -74,7 +74,7 @@ fn locate(clock: &var port.Meter, domain: &[u8], due: u64) -> resolve.Result {
 fn connect(link: Link, target: port.Address, clock: &var port.Meter) -> Result<Session, u8> {
     let wire = socket.Stream.open(target)?
     let active = pool.Pool.create()
-    const dial = pool.Dial { host: link.host, address: target, protocol: link.protocol, roots: link.roots, due: link.due }
+    const dial = pool.Dial { host: link.host, address: target, alpn: link.alpn, roots: link.roots, due: link.due }
     const error = active.connect(&var wire, clock, dial)
     early error == port.Error.none.raw() => Result.ok(Session { pool: active, wire })
     wire.close()
@@ -82,7 +82,7 @@ fn connect(link: Link, target: port.Address, clock: &var port.Meter) -> Result<S
 }
 
 Gate : Self {
-    fn reuse(self: Self, origin: route.Origin) -> bool {
+    fn reuse(self: Self, origin: uri.Origin) -> bool {
         self.pool.reuse(origin)
     }
     fn close(self: Self, wire: &var port.Wire, due: u64) {
@@ -98,7 +98,7 @@ Session : Self {
         early found.error != port.Error.none.raw() => Result.err(found.error)
         connect(link, port.Address { host: found.host, port: link.port }, &var clock)
     }
-    pub fn reuse(self: &var Self, origin: route.Origin) -> bool {
+    pub fn reuse(self: &var Self, origin: uri.Origin) -> bool {
         (Gate { pool: &var self.pool }).reuse(origin)
     }
     pub fn close(self: &var Self, due: u64) {
@@ -125,9 +125,9 @@ Session : Self {
         const active = &self.pool
         active.error()
     }
-    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+    pub fn alpn(self: &Self, output: &var [u8]) -> usize {
         const active = &self.pool
-        active.protocol(output)
+        active.alpn(output)
     }
 }
 

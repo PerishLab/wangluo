@@ -51,15 +51,25 @@ pub enum Suite: u16 {
 Suite : Copy {}
 
 pub enum Scheme: u16 {
-    prime = 0x0403
-    salt = 0x0804
-    wide = 0x0806
-    twist = 0x0807
-    strict = 0x0809
-    deep = 0x080b
+    ecdsa = 0x0403
+    edwards = 0x0807
 }
 
 Scheme : Copy {}
+
+pub enum Rsa: u16 {
+    short = 0x0804
+    long = 0x0806
+}
+
+Rsa : Copy {}
+
+pub enum Pss: u16 {
+    short = 0x0809
+    long = 0x080b
+}
+
+Pss : Copy {}
 
 pub enum Kind: u8 {
     change = 20
@@ -75,7 +85,7 @@ pub enum Form: u8 {
     server = 2
     ticket = 4
     sealed = 8
-    paper = 11
+    certificate = 11
     verify = 15
     done = 20
     update = 24
@@ -85,10 +95,10 @@ pub enum Form: u8 {
 Form : Copy {}
 
 pub enum Field: u16 {
-    name = 0
+    sni = 0
     groups = 10
     schemes = 13
-    protocol = 16
+    alpn = 16
     shared = 41
     versions = 43
     token = 44
@@ -104,7 +114,7 @@ pub enum Code: u8 {
     record = 20
     large = 22
     hand = 40
-    paper = 42
+    certificate = 42
     stale = 45
     fault = 47
     issuer = 48
@@ -115,7 +125,7 @@ pub enum Code: u8 {
     missing = 109
     refused = 110
     unknown = 112
-    protocol = 120
+    alpn = 120
     none = 255
 }
 
@@ -135,7 +145,7 @@ pub enum Stage: u8 {
     offer = 1
     retry = 2
     sealed = 3
-    paper = 4
+    certificate = 4
     verify = 5
     done = 6
     ready = 7

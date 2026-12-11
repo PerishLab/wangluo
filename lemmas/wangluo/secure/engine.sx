@@ -1,6 +1,6 @@
 import enigma.curve.exchange
-import wangluo.secure.{alert, digest, message, offer, schedule, state}
-import wangluo.trust.{chain, frame}
+import wangluo.secure.{alert, digest, hkdf, message, offer, state}
+import wangluo.trust.{chain, der}
 
 const empty: [u8; 32] = [0; 32]
 const blank: [u8; 64] = [0; 64]
@@ -21,7 +21,7 @@ struct Store {
     secret: [u8; 32]
     nonce: [u8; 32]
     session: [u8; 32]
-    protocol: [u8; 64]
+    alpn: [u8; 64]
     resume: [u8; 32]
     age: u32
 }
@@ -39,7 +39,7 @@ pub struct Engine {
     meta: Meta
     store: Store
     vault: Vault
-    schedule: schedule.Schedule
+    schedule: hkdf.Schedule
     digest: digest.Digest
     peer: message.Peer
 }
@@ -48,9 +48,9 @@ Engine : Self {
     fn build(material: &[u8], suite: u16, flags: u8) -> Engine {
         Engine {
             meta: Meta { stage: alert.Stage.idle.raw(), suite, flags, count: 0, length: 0, alert: alert.Code.none.raw() },
-            store: Store { secret: empty, nonce: empty, session: empty, protocol: blank, resume: empty, age: 0 },
+            store: Store { secret: empty, nonce: empty, session: empty, alpn: blank, resume: empty, age: 0 },
             vault: Vault { data: List.filled(room, zero), host: 0, offer: 0, ticket: 0, shift: 0, ready: 0 },
-            schedule: schedule.Schedule.start(material),
+            schedule: hkdf.Schedule.start(material),
             digest: digest.Digest.start(),
             peer: message.Peer.idle(0),
         }
@@ -110,16 +110,16 @@ Engine : Self {
         early self.meta.stage != alert.Stage.idle.raw() => self.fail(alert.Code.wrong.raw())
         early (self.meta.flags & 64) != 0 => self.fail(alert.Code.inner.raw())
         early input.nonce.len() != 32 || input.secret.len() != 32 || input.session.len() > 32 => self.fail(alert.Code.inner.raw())
-        early input.host.len() > 255 || input.protocol.len() > 255 => self.fail(alert.Code.inner.raw())
+        early input.host.len() > 255 || input.alpn.len() > 255 => self.fail(alert.Code.inner.raw())
         const size = self.bind(offer.build(input, share, output), output)
         early size == 0 => self.fail(alert.Code.inner.raw())
         alert.copy(input.secret, &var self.store.secret)
         alert.copy(input.nonce, &var self.store.nonce)
         alert.copy(input.session, &var self.store.session[..input.session.len()])
         alert.copy(input.host, &var self.vault.data[..input.host.len()])
-        alert.copy(input.protocol, &var self.vault.data[256..256 + input.protocol.len()])
+        alert.copy(input.alpn, &var self.vault.data[256..256 + input.alpn.len()])
         self.vault.host = input.host.len()
-        self.vault.offer = input.protocol.len()
+        self.vault.offer = input.alpn.len()
         self.meta.count = input.session.len()
         self.meta.flags = (self.meta.flags & 40) | state.bit(offer.domain(input.host), 1) | state.bit(share, 2)
         early !state.feed(&output[..size], &var self.digest) => self.fail(alert.Code.inner.raw())
@@ -129,7 +129,7 @@ Engine : Self {
     }
     fn retry(self: &var Self, reply: offer.Reply, output: &var [u8]) -> state.Step {
         early !state.derive(&empty, 5, &var self.schedule) => self.fail(alert.Code.inner.raw())
-        const plan = offer.Input { host: &self.vault.data[..self.vault.host], protocol: &self.vault.data[256..256 + self.vault.offer], nonce: &self.store.nonce, secret: &self.store.secret, session: &self.store.session[..self.meta.count], token: &reply.token[..reply.count] }
+        const plan = offer.Input { host: &self.vault.data[..self.vault.host], alpn: &self.vault.data[256..256 + self.vault.offer], nonce: &self.store.nonce, secret: &self.store.secret, session: &self.store.session[..self.meta.count], token: &reply.token[..reply.count] }
         const size = self.bind(offer.build(plan, true, output), output)
         early size == 0 => self.fail(alert.Code.inner.raw())
         early !state.feed(&output[..size], &var self.digest) => self.fail(alert.Code.inner.raw())
@@ -171,25 +171,25 @@ Engine : Self {
     fn sealed(self: &var Self, raw: &[u8]) -> state.Step {
         const detail = message.sealed(&raw[4..], (self.meta.flags & 1) != 0, &self.vault.data[256..256 + self.vault.offer])
         early !detail.valid => self.fail(detail.alert)
-        alert.copy(&detail.protocol[..detail.length], &var self.store.protocol[..detail.length])
+        alert.copy(&detail.alpn[..detail.length], &var self.store.alpn[..detail.length])
         self.meta.length = detail.length
         early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
         self.meta.stage = state.stage((self.meta.flags & 16) != 0)
         state.outcome(0, state.level(&self.schedule), state.Event.none.raw(), self.meta.stage)
     }
-    fn papers(self: &var Self, raw: &[u8], policy: state.Policy) -> state.Step {
+    fn certificates(self: &var Self, raw: &[u8], policy: state.Policy) -> state.Step {
         const bound = &self.vault.data[..self.vault.host]
         early bound.len() > 0 && !alert.same(bound, policy.host) => self.fail(alert.Code.fault.raw())
-        const zero = frame.Span { start: 0, end: 0 }
-        let spans: [frame.Span; 16] = [zero; 16]
+        const zero = der.Span { start: 0, end: 0 }
+        let spans: [der.Span; 16] = [zero; 16]
         const body = &raw[4..]
-        const list = message.papers(body, &var spans)
+        const list = message.certificates(body, &var spans)
         early !list.valid => self.fail(list.alert)
         const leaf = &body[spans[0].start..spans[0].end]
         const request = chain.Request { leaf, extra: chain.Bundle { data: body, spans: &spans[1..list.count] }, roots: policy.roots, host: policy.host }
         const code = state.verdict(request.check(policy.now))
         early code != alert.Code.none.raw() => self.fail(code)
-        early !state.mount(leaf, &var self.peer) => self.fail(alert.Code.paper.raw())
+        early !state.mount(leaf, &var self.peer) => self.fail(alert.Code.certificate.raw())
         early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
         self.meta.stage = alert.Stage.verify.raw()
         state.outcome(0, state.level(&self.schedule), state.Event.none.raw(), self.meta.stage)
@@ -207,7 +207,7 @@ Engine : Self {
         let prior: [u8; 32] = empty
         early !state.read(&var self.digest, &var prior) => self.fail(alert.Code.inner.raw())
         const peer = state.pick(1, &self.schedule)
-        const expect = schedule.Seed.from(&peer).verify(&prior)
+        const expect = hkdf.Seed.from(&peer).verify(&prior)
         const code = message.done(&raw[4..], &expect)
         early code != alert.Code.none.raw() => self.fail(code)
         early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
@@ -215,7 +215,7 @@ Engine : Self {
         early !state.read(&var self.digest, &var hash) => self.fail(alert.Code.inner.raw())
         let sender = state.pick(0, &self.schedule)
         early !state.derive(&hash, 1, &var self.schedule) => self.fail(alert.Code.inner.raw())
-        const proof = schedule.Seed.from(&sender).verify(&hash)
+        const proof = hkdf.Seed.from(&sender).verify(&hash)
         alert.wipe(&var sender)
         const size = message.write(alert.Form.done.raw(), &proof, output)
         early size == 0 => self.fail(alert.Code.inner.raw())
@@ -232,7 +232,7 @@ Engine : Self {
         const width = parsed.body.size()
         early width + 776 > room => self.fail(alert.Code.decode.raw())
         const base = state.pick(3, &self.schedule)
-        const secret = schedule.Seed.from(&base).ticket(&body[parsed.nonce.start..parsed.nonce.end])
+        const secret = hkdf.Seed.from(&base).ticket(&body[parsed.nonce.start..parsed.nonce.end])
         alert.copy(&secret, &var self.store.resume)
         alert.copy(&body[parsed.body.start..parsed.body.end], &var self.vault.data[776..776 + width])
         self.store.age = parsed.age
@@ -270,17 +270,17 @@ Engine : Self {
         const stage = self.meta.stage
         early (stage == alert.Stage.offer.raw() || stage == alert.Stage.retry.raw()) && form == alert.Form.server.raw() => self.server(raw, output)
         early stage == alert.Stage.sealed.raw() && form == alert.Form.sealed.raw() => self.sealed(raw)
-        early stage == alert.Stage.paper.raw() && form == alert.Form.paper.raw() => self.papers(raw, policy)
+        early stage == alert.Stage.certificate.raw() && form == alert.Form.certificate.raw() => self.certificates(raw, policy)
         early stage == alert.Stage.verify.raw() && form == alert.Form.verify.raw() => self.verify(raw)
         early stage == alert.Stage.done.raw() && form == alert.Form.done.raw() => self.finish(raw, output)
         early stage == alert.Stage.ready.raw() && form == alert.Form.ticket.raw() => self.issue(&raw[4..])
         early stage == alert.Stage.ready.raw() && form == alert.Form.update.raw() => self.update(&raw[4..], output)
         self.fail(alert.Code.wrong.raw())
     }
-    pub fn secrets(self: &Self) -> schedule.Secrets {
+    pub fn secrets(self: &Self) -> hkdf.Secrets {
         state.query(self.meta.suite, &self.schedule)
     }
-    pub fn packet(self: &Self, sender: bool) -> schedule.Material {
+    pub fn packet(self: &Self, sender: bool) -> hkdf.Material {
         state.packet(self.meta.suite, sender, &self.schedule)
     }
     pub fn token(self: &Self) -> [u8; 32] {
@@ -297,9 +297,9 @@ Engine : Self {
     pub fn status(self: &Self) -> state.Status {
         state.Status { stage: self.meta.stage, suite: self.meta.suite, alert: self.meta.alert, age: self.store.age }
     }
-    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+    pub fn alpn(self: &Self, output: &var [u8]) -> usize {
         early output.len() < self.meta.length => 0
-        alert.copy(&self.store.protocol[..self.meta.length], &var output[..self.meta.length])
+        alert.copy(&self.store.alpn[..self.meta.length], &var output[..self.meta.length])
         self.meta.length
     }
 }

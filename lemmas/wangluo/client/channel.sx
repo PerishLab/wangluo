@@ -1,5 +1,5 @@
 import wangluo.client.port
-import wangluo.secure.{alert, client, offer, state}
+import wangluo.secure.{alert, offer, state, tls}
 import wangluo.trust.chain
 import wangluo.wire.token
 
@@ -17,7 +17,7 @@ const empty: [u8; 0] = []
 
 pub view Policy {
     pub host: &[u8]
-    pub protocol: &[u8]
+    pub alpn: &[u8]
     pub roots: chain.Bundle
     pub due: u64
 }
@@ -32,7 +32,7 @@ view Rule {
 Rule : Copy {}
 
 view Core {
-    core: &var client.Client
+    core: &var tls.Client
 }
 
 struct Queue {
@@ -47,7 +47,7 @@ pub struct Channel {
     wire: Queue
     plain: Queue
     out: List<u8>
-    core: client.Client
+    core: tls.Client
 }
 
 fn flush(wire: &var port.Wire, data: &[u8], due: u64) -> u8 {
@@ -101,28 +101,28 @@ Queue : Self {
 }
 
 Core : Self {
-    fn begin(self: Self, plan: offer.Input, out: &var [u8]) -> client.Report {
+    fn begin(self: Self, plan: offer.Input, out: &var [u8]) -> tls.Report {
         self.core.begin(plan, true, out)
     }
-    fn close(self: Self, note: &var [u8]) -> client.Report {
+    fn close(self: Self, note: &var [u8]) -> tls.Report {
         self.core.close(note)
     }
-    fn intake(self: Self, bytes: &[u8], rule: state.Policy, out: &var [u8]) -> client.Report {
+    fn intake(self: Self, bytes: &[u8], rule: state.Policy, out: &var [u8]) -> tls.Report {
         self.core.receive(bytes, rule, out)
     }
-    fn decode(self: Self, bytes: &[u8], plain: &var [u8], note: &var [u8]) -> client.Report {
+    fn decode(self: Self, bytes: &[u8], plain: &var [u8], note: &var [u8]) -> tls.Report {
         self.core.read(bytes, plain, note)
     }
-    fn protect(self: Self, bytes: &[u8], out: &var [u8]) -> client.Report {
+    fn protect(self: Self, bytes: &[u8], out: &var [u8]) -> tls.Report {
         self.core.write(bytes, out)
     }
 }
 
-fn stage(core: &client.Client) -> u8 {
+fn stage(core: &tls.Client) -> u8 {
     core.status().stage
 }
 
-fn wipe(wire: &var Queue, plain: &var Queue, core: &var client.Client) {
+fn wipe(wire: &var Queue, plain: &var Queue, core: &var tls.Client) {
     wire.clear()
     plain.clear()
     core.wipe()
@@ -142,7 +142,7 @@ fn serve(output: &var [u8], queue: &var Queue) -> usize {
 
 Channel : Self {
     pub fn create() -> Channel {
-        Channel { alert: alert.Code.none.raw(), error: port.Error.none.raw(), wire: Queue { data: List.filled(Limit.buffer.raw(), zero), start: 0, end: 0 }, plain: Queue { data: List.filled(Limit.buffer.raw(), zero), start: 0, end: 0 }, out: List.filled(Limit.buffer.raw(), zero), core: client.Client.start() }
+        Channel { alert: alert.Code.none.raw(), error: port.Error.none.raw(), wire: Queue { data: List.filled(Limit.buffer.raw(), zero), start: 0, end: 0 }, plain: Queue { data: List.filled(Limit.buffer.raw(), zero), start: 0, end: 0 }, out: List.filled(Limit.buffer.raw(), zero), core: tls.Client.start() }
     }
     fn clean(self: &var Self) {
         early stage(&self.core) == alert.Stage.idle.raw()
@@ -194,7 +194,7 @@ Channel : Self {
         let secret: [u8; 32] = [0; 32]
         let session: [u8; 32] = [0; 32]
         early !meter.fill(&var nonce) || !meter.fill(&var secret) || !meter.fill(&var session) => self.abort(wire, alert.Code.none.raw(), port.Error.entropy.raw())
-        const plan = offer.Input { host: rule.policy.host, protocol: rule.policy.protocol, nonce: &nonce, secret: &secret, session: &session, token: &empty }
+        const plan = offer.Input { host: rule.policy.host, alpn: rule.policy.alpn, nonce: &nonce, secret: &secret, session: &session, token: &empty }
         const first = (Core { core: &var self.core }).begin(plan, &var self.out[..Limit.send.raw()])
         alert.wipe(&var secret)
         early first.stage == alert.Stage.failed.raw() || first.produced == 0 => self.abort(wire, first.alert, port.Error.secure.raw())
@@ -205,7 +205,7 @@ Channel : Self {
     pub fn open(self: &var Self, wire: &var port.Wire, meter: &var port.Meter, policy: Policy) -> u8 {
         self.clean()
         switch meter.wall() {
-            Option.some(now) => self.launch(wire, meter, Rule { policy: state.Policy { host: policy.host, protocol: policy.protocol, roots: policy.roots, now }, due: policy.due })
+            Option.some(now) => self.launch(wire, meter, Rule { policy: state.Policy { host: policy.host, alpn: policy.alpn, roots: policy.roots, now }, due: policy.due })
             Option.none => self.abort(wire, alert.Code.none.raw(), port.Error.clock.raw())
         }
     }
@@ -290,8 +290,8 @@ Channel : Self {
     pub fn error(self: &Self) -> u8 {
         self.error
     }
-    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+    pub fn alpn(self: &Self, output: &var [u8]) -> usize {
         const core = &self.core
-        core.protocol(output)
+        core.alpn(output)
     }
 }

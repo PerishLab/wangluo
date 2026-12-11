@@ -1,4 +1,4 @@
-import wangluo.secure.{alert, digest, message, schedule}
+import wangluo.secure.{alert, digest, hkdf, message}
 import wangluo.trust.chain
 
 pub enum Event: u8 {
@@ -15,7 +15,7 @@ Event : Copy {}
 
 pub view Policy {
     pub host: &[u8]
-    pub protocol: &[u8]
+    pub alpn: &[u8]
     pub roots: chain.Bundle
     pub now: u64
 }
@@ -72,7 +72,7 @@ pub fn verdict(code: chain.Verdict) -> u8 {
     early code == chain.Verdict.valid => alert.Code.none.raw()
     early code == chain.Verdict.stale => alert.Code.stale.raw()
     early code == chain.Verdict.unknown => alert.Code.issuer.raw()
-    alert.Code.paper.raw()
+    alert.Code.certificate.raw()
 }
 
 pub fn bit(flag: bool, mask: u8) -> u8 {
@@ -82,7 +82,7 @@ pub fn bit(flag: bool, mask: u8) -> u8 {
 
 pub fn stage(resumed: bool) -> u8 {
     early resumed => alert.Stage.done.raw()
-    alert.Stage.paper.raw()
+    alert.Stage.certificate.raw()
 }
 
 pub fn outcome(written: usize, level: u8, event: u8, stage: u8) -> Step {
@@ -153,36 +153,36 @@ Entry : Self {
     }
 }
 
-pub fn packet(suite: u16, sender: bool, target: &schedule.Schedule) -> schedule.Material {
+pub fn packet(suite: u16, sender: bool, target: &hkdf.Schedule) -> hkdf.Material {
     const empty: [u8; 32] = [0; 32]
     const stage = target.stage()
     const live = stage == alert.Level.hand.raw() || stage == alert.Level.live.raw()
     const first = stage == alert.Level.early.raw() && sender
-    early !live && !first => schedule.Seed.from(&empty).packet(0)
+    early !live && !first => hkdf.Seed.from(&empty).packet(0)
     const seed = target.pick(sender)
-    schedule.Seed.from(&seed).packet(suite)
+    hkdf.Seed.from(&seed).packet(suite)
 }
 
-pub fn clean(one: &var schedule.Schedule, two: &var digest.Digest, three: &var message.Peer) {
+pub fn clean(one: &var hkdf.Schedule, two: &var digest.Digest, three: &var message.Peer) {
     one.wipe()
     two.wipe()
     three.wipe()
 }
 
-pub fn reset(needed: bool, target: &var schedule.Schedule) {
+pub fn reset(needed: bool, target: &var hkdf.Schedule) {
     early !needed
     target.reset()
 }
 
-pub fn binder(external: bool, hash: &[u8], target: &schedule.Schedule) -> [u8; 32] {
+pub fn binder(external: bool, hash: &[u8], target: &hkdf.Schedule) -> [u8; 32] {
     target.binder(external, hash)
 }
 
-pub fn hand(shared: &[u8], hash: &[u8], target: &var schedule.Schedule) -> bool {
+pub fn hand(shared: &[u8], hash: &[u8], target: &var hkdf.Schedule) -> bool {
     target.hand(shared, hash)
 }
 
-pub fn derive(hash: &[u8], kind: u8, target: &var schedule.Schedule) -> bool {
+pub fn derive(hash: &[u8], kind: u8, target: &var hkdf.Schedule) -> bool {
     early kind == 0 => target.early(hash)
     early kind == 1 => target.master(hash)
     early kind == 2 => target.finish(hash)
@@ -191,7 +191,7 @@ pub fn derive(hash: &[u8], kind: u8, target: &var schedule.Schedule) -> bool {
     true
 }
 
-fn drop(target: &var schedule.Schedule) -> bool {
+fn drop(target: &var hkdf.Schedule) -> bool {
     target.clear()
     true
 }
@@ -204,17 +204,17 @@ pub fn check(body: &[u8], hash: &[u8], target: &message.Peer) -> u8 {
     target.check(body, hash)
 }
 
-pub fn query(suite: u16, target: &schedule.Schedule) -> schedule.Secrets {
+pub fn query(suite: u16, target: &hkdf.Schedule) -> hkdf.Secrets {
     target.secrets(suite)
 }
 
-pub fn pick(kind: u8, target: &schedule.Schedule) -> [u8; 32] {
+pub fn pick(kind: u8, target: &hkdf.Schedule) -> [u8; 32] {
     early kind == 0 => target.client()
     early kind == 1 => target.server()
     early kind == 2 => target.token()
     target.resume()
 }
 
-pub fn level(target: &schedule.Schedule) -> u8 {
+pub fn level(target: &hkdf.Schedule) -> u8 {
     target.stage()
 }

@@ -1,11 +1,11 @@
-import wangluo.secure.{alert, cipher, engine, offer, record, schedule, state}
-import wangluo.trust.{chain, frame}
+import wangluo.secure.{alert, cipher, engine, hkdf, offer, record, state}
+import wangluo.trust.{chain, der}
 
 const limit: usize = 32768
 const cap: usize = 16640
 const zero: u8 = 0
 const none: [u8; 0] = []
-const empty: [frame.Span; 0] = []
+const empty: [der.Span; 0] = []
 
 pub struct Report {
     pub consumed: usize
@@ -78,7 +78,7 @@ fn status(core: &engine.Engine) -> state.Status {
     core.status()
 }
 
-fn secrets(core: &engine.Engine) -> schedule.Secrets {
+fn secrets(core: &engine.Engine) -> hkdf.Secrets {
     core.secrets()
 }
 
@@ -201,7 +201,7 @@ Client : Self {
     fn post(self: &var Self, body: &[u8], send: &var [u8]) -> Report {
         early !self.push(body) => self.abort(alert.Code.decode.raw(), send)
         const roots = chain.Bundle { data: &none, spans: &empty }
-        self.drain(state.Policy { host: &none, protocol: &none, roots, now: 0 }, send)
+        self.drain(state.Policy { host: &none, alpn: &none, roots, now: 0 }, send)
     }
     fn notice(self: &var Self, body: &[u8], consumed: usize, send: &var [u8]) -> Report {
         early body.len() != 2 || self.queue.used != 0 => self.abort(alert.Code.decode.raw(), send)
@@ -289,10 +289,10 @@ Client : Self {
         self.drop(true, alert.Code.close.raw())
         Report { consumed: 0, produced, plain: 0, alert: alert.Code.close.raw(), stage: alert.Stage.closed.raw(), event: 0 }
     }
-    pub fn secrets(self: &Self) -> schedule.Secrets {
+    pub fn secrets(self: &Self) -> hkdf.Secrets {
         secrets(&self.engine)
     }
-    pub fn packet(self: &Self, sender: bool) -> schedule.Material {
+    pub fn packet(self: &Self, sender: bool) -> hkdf.Material {
         self.engine.packet(sender)
     }
     pub fn status(self: &Self) -> state.Status {
@@ -301,8 +301,8 @@ Client : Self {
     pub fn counts(self: &Self) -> Counts {
         Counts { read: record.count(&self.reader), write: record.count(&self.writer) }
     }
-    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
-        self.engine.protocol(output)
+    pub fn alpn(self: &Self, output: &var [u8]) -> usize {
+        self.engine.alpn(output)
     }
     pub fn key(self: &Self) -> [u8; 32] {
         self.engine.key()

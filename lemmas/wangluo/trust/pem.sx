@@ -1,4 +1,4 @@
-import wangluo.trust.frame
+import wangluo.trust.der
 import wenzi.base
 
 const step: usize = 4
@@ -14,7 +14,7 @@ enum Mark: u8 {
 
 pub view Store {
     pub data: &[u8]
-    pub spans: &[frame.Span]
+    pub spans: &[der.Span]
 }
 
 Store : Copy {}
@@ -93,13 +93,13 @@ Chunk : Self {
 }
 
 fn valid(bytes: &[u8]) -> bool {
-    let reader = frame.Reader.from(bytes)
-    const zero = frame.Span { start: 0, end: 0 }
-    const item = switch reader.expect(frame.Tag.sequence.raw()) {
+    let reader = der.Reader.from(bytes)
+    const zero = der.Span { start: 0, end: 0 }
+    const item = switch reader.expect(der.Tag.sequence.raw()) {
         Option.some(found) => found
-        Option.none => frame.Item { tag: 0, total: zero, body: zero }
+        Option.none => der.Item { tag: 0, total: zero, body: zero }
     }
-    item.tag == frame.Tag.sequence.raw() && reader.done()
+    item.tag == der.Tag.sequence.raw() && reader.done()
 }
 
 Cursor : Self {
@@ -109,13 +109,13 @@ Cursor : Self {
             self.at += 1
         }
     }
-    fn finish(self: &var Self, data: &[u8], fill: usize, out: &[u8]) -> Option<frame.Span> {
+    fn finish(self: &var Self, data: &[u8], fill: usize, out: &[u8]) -> Option<der.Span> {
         const source = Source { data }
         const after = source.footer(self.at)?
         self.at = after
         early fill != 0 || self.used == self.start => Option.none
         early !valid(&out[self.start..self.used]) => Option.none
-        Option.some(frame.Span { start: self.start, end: self.used })
+        Option.some(der.Span { start: self.start, end: self.used })
     }
     fn next(self: &var Self) -> bool {
         self.at += 1
@@ -146,7 +146,7 @@ Cursor : Self {
             count += 1
         }
     }
-    fn block(self: &var Self, data: &[u8], out: &var [u8]) -> Option<frame.Span> {
+    fn block(self: &var Self, data: &[u8], out: &var [u8]) -> Option<der.Span> {
         const source = Source { data }
         const next = source.header(self.at)?
         self.at = next
@@ -160,7 +160,7 @@ Cursor : Self {
     }
 }
 
-pub fn decode(source: &[u8], out: &var [u8], spans: &var [frame.Span]) -> Option<usize> {
+pub fn decode(source: &[u8], out: &var [u8], spans: &var [der.Span]) -> Option<usize> {
     let cursor = Cursor { at: 0, used: 0, start: 0 }
     let count: usize = 0
     loop {

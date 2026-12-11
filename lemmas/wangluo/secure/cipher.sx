@@ -1,5 +1,5 @@
 import enigma.cipher.{aead, gcm, packet}
-import wangluo.secure.{alert, schedule}
+import wangluo.secure.{alert, hkdf}
 
 const limit: u64 = 0xffffffffffffffff
 const head: usize = 5
@@ -73,7 +73,7 @@ Key : Self {
         }
     }
     pub fn from(suite: u16, secret: &[u8]) -> Key {
-        const seed = schedule.Seed { bytes: secret }
+        const seed = hkdf.Seed { bytes: secret }
         const material = seed.live(suite)
         early !material.valid => Key.idle(0)
         Key {
@@ -98,7 +98,7 @@ Key : Self {
         self.active = false
     }
     pub fn apply(self: &var Self, suite: u16, secret: &[u8]) -> bool {
-        const seed = schedule.Seed { bytes: secret }
+        const seed = hkdf.Seed { bytes: secret }
         const material = seed.live(suite)
         early !material.valid => false
         alert.copy(&material.key, &var self.bytes)
