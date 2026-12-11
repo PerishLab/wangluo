@@ -1,12 +1,12 @@
 import wangluo.secure.{alert, offer}
-import wangluo.trust.{extend, frame, paper, scheme, verify}
+import wangluo.trust.{certificate, der, extend, scheme, verify}
 
 const blank: [u8; 64] = [0; 64]
 const pad: usize = 64
 const limit: usize = 512
 
 pub struct Detail {
-    pub protocol: [u8; 64]
+    pub alpn: [u8; 64]
     pub length: usize
     pub alert: u8
     pub valid: bool
@@ -41,8 +41,8 @@ Expect : Copy {}
 pub struct Ticket {
     pub age: u32
     pub shift: u32
-    pub nonce: frame.Span
-    pub body: frame.Span
+    pub nonce: der.Span
+    pub body: der.Span
     pub alert: u8
     pub valid: bool
 }
@@ -50,18 +50,18 @@ pub struct Ticket {
 Ticket : Copy {}
 
 fn reject(code: u8) -> Detail {
-    Detail { protocol: blank, length: 0, alert: code, valid: false }
+    Detail { alpn: blank, length: 0, alert: code, valid: false }
 }
 
 fn miss(code: u8) -> Ticket {
-    const zero = frame.Span { start: 0, end: 0 }
+    const zero = der.Span { start: 0, end: 0 }
     Ticket { age: 0, shift: 0, nonce: zero, body: zero, alert: code, valid: false }
 }
 
 fn bit(tag: u16) -> u8 {
-    early tag == alert.Field.name.raw() => 1
+    early tag == alert.Field.sni.raw() => 1
     early tag == alert.Field.groups.raw() => 2
-    early tag == alert.Field.protocol.raw() => 4
+    early tag == alert.Field.alpn.raw() => 4
     0
 }
 
@@ -74,7 +74,7 @@ fn choose(data: &[u8], expect: Expect, detail: &var Detail) -> u8 {
     early width == 0 || width > 64 || 1 + width != total => alert.Code.decode.raw()
     const item = &data[3..3 + width]
     early !offer.contains(expect.offered, item) => alert.Code.fault.raw()
-    alert.copy(item, &var detail.protocol[..width])
+    alert.copy(item, &var detail.alpn[..width])
     detail.length = width
     alert.Code.none.raw()
 }
@@ -86,16 +86,16 @@ fn groups(data: &[u8]) -> u8 {
     alert.Code.none.raw()
 }
 
-fn host(data: &[u8], named: bool) -> u8 {
+fn sni(data: &[u8], named: bool) -> u8 {
     early !named => alert.Code.refused.raw()
     early data.len() != 0 => alert.Code.decode.raw()
     alert.Code.none.raw()
 }
 
 fn entry(tag: u16, data: &[u8], expect: Expect, detail: &var Detail) -> u8 {
-    early tag == alert.Field.name.raw() => host(data, expect.named)
+    early tag == alert.Field.sni.raw() => sni(data, expect.named)
     early tag == alert.Field.groups.raw() => groups(data)
-    early tag == alert.Field.protocol.raw() => choose(data, expect, detail)
+    early tag == alert.Field.alpn.raw() => choose(data, expect, detail)
     alert.Code.refused.raw()
 }
 
@@ -103,7 +103,7 @@ pub fn sealed(body: &[u8], named: bool, offered: &[u8]) -> Detail {
     early body.len() < 2 => reject(alert.Code.decode.raw())
     const total = alert.load(body, 0).into<usize>()
     early total + 2 != body.len() => reject(alert.Code.decode.raw())
-    let detail = Detail { protocol: blank, length: 0, alert: alert.Code.none.raw(), valid: true }
+    let detail = Detail { alpn: blank, length: 0, alert: alert.Code.none.raw(), valid: true }
     const expect = Expect { named, offered }
     let at: usize = 2
     let seen: u8 = 0
@@ -126,7 +126,7 @@ pub fn sealed(body: &[u8], named: bool, offered: &[u8]) -> Detail {
     detail
 }
 
-pub fn papers(body: &[u8], spans: &var [frame.Span]) -> Chain {
+pub fn certificates(body: &[u8], spans: &var [der.Span]) -> Chain {
     early body.len() < 4 => Chain { count: 0, alert: alert.Code.decode.raw(), valid: false }
     early body[0] != 0 => Chain { count: 0, alert: alert.Code.decode.raw(), valid: false }
     const total = alert.triple(body, 1)
@@ -139,8 +139,8 @@ pub fn papers(body: &[u8], spans: &var [frame.Span]) -> Chain {
         const size = alert.triple(body, at)
         const start = at + 3
         early size == 0 || start + size + 2 > body.len() => Chain { count: 0, alert: alert.Code.decode.raw(), valid: false }
-        early count >= spans.len() => Chain { count: 0, alert: alert.Code.paper.raw(), valid: false }
-        spans[count] = frame.Span { start, end: start + size }
+        early count >= spans.len() => Chain { count: 0, alert: alert.Code.certificate.raw(), valid: false }
+        spans[count] = der.Span { start, end: start + size }
         count += 1
         const mark = start + size
         const extra = alert.load(body, mark).into<usize>()
@@ -162,9 +162,9 @@ Peer : Self {
         }
     }
     pub fn load(self: &var Self, leaf: &[u8]) -> bool {
-        const parsed = paper.parse(leaf)
+        const parsed = certificate.parse(leaf)
         early parsed.state != extend.Status.valid.raw() => false
-        const key = parsed.paper.identity.key
+        const key = parsed.certificate.identity.key
         const width = key.body.size()
         const tail = key.extra.size()
         early width == 0 || width > limit || tail > 16 => false
@@ -195,7 +195,7 @@ Peer : Self {
         let raw: [u8; 528] = [0; 528]
         alert.copy(&self.body[..self.width], &var raw[..self.width])
         alert.copy(&self.extra[..self.tail], &var raw[self.width..self.width + self.tail])
-        const key = paper.Key { kind: self.kind, body: frame.Span { start: 0, end: self.width }, extra: frame.Span { start: self.width, end: self.width + self.tail } }
+        const key = certificate.Key { kind: self.kind, body: der.Span { start: 0, end: self.width }, extra: der.Span { start: self.width, end: self.width + self.tail } }
         let packed: [u8; 642] = [0; 642]
         for index in 0..pad {
             packed[index] = 0x20
@@ -206,7 +206,7 @@ Peer : Self {
         const total = mark + 32
         alert.copy(&body[4..4 + size], &var packed[total..total + size])
         const signer = verify.Signer { data: &raw[..self.width + self.tail], key }
-        const proof = paper.Proof { scheme: mapped, body: frame.Span { start: 0, end: total }, code: frame.Span { start: total, end: total + size } }
+        const proof = certificate.Proof { scheme: mapped, body: der.Span { start: 0, end: total }, code: der.Span { start: total, end: total + size } }
         const target = verify.Target { data: &packed[..total + size], proof }
         early signer.check(target) => alert.Code.none.raw()
         alert.Code.broken.raw()
@@ -214,10 +214,10 @@ Peer : Self {
 }
 
 fn map(code: u16) -> u8 {
-    early code == alert.Scheme.twist.raw() => scheme.Sign.twist.raw()
-    early code == alert.Scheme.prime.raw() => scheme.Sign.prime.raw()
-    early code == alert.Scheme.salt.raw() || code == alert.Scheme.strict.raw() => scheme.Sign.salt.raw()
-    early code == alert.Scheme.wide.raw() || code == alert.Scheme.deep.raw() => scheme.Sign.wide.raw()
+    early code == alert.Scheme.edwards.raw() => scheme.Sign.edwards.raw()
+    early code == alert.Scheme.ecdsa.raw() => scheme.Sign.ecdsa.raw()
+    early code == alert.Rsa.short.raw() || code == alert.Pss.short.raw() => scheme.Pss.short.raw()
+    early code == alert.Rsa.long.raw() || code == alert.Pss.long.raw() => scheme.Pss.long.raw()
     0
 }
 
@@ -242,8 +242,8 @@ pub fn ticket(body: &[u8]) -> Ticket {
     Ticket {
         age,
         shift,
-        nonce: frame.Span { start: 9, end: mark },
-        body: frame.Span { start, end: start + size },
+        nonce: der.Span { start: 9, end: mark },
+        body: der.Span { start, end: start + size },
         alert: alert.Code.none.raw(),
         valid: true,
     }

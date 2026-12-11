@@ -28,5 +28,7 @@ registry = "perish"
 lemmas = ["wangluo"]
 
 [release.specs]
+issue = 13
+generation = "40f7654971cf4ce9d795577dbfdb4829f2e8668fa7564c7e6bfc307f378f8c71"
 source = "https://specs.wangluo.perish.uk"
 version = "v0.1.0"

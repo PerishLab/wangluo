@@ -1,4 +1,4 @@
-import wangluo.trust.frame
+import wangluo.trust.der
 
 const short: usize = 13
 const wide: usize = 15
@@ -79,13 +79,13 @@ Text : Self {
         const unit = self.pair(at + 8)?
         convert(Date { year: value, month, day: date, hour: clock, minute: slice, unit })
     }
-    fn compact(self: Self, span: frame.Span) -> Option<i64> {
+    fn compact(self: Self, span: der.Span) -> Option<i64> {
         early span.size() != short => Option.none
         early self.data[span.end - 1] != Mark.tail.raw() => Option.none
         const raw = self.pair(span.start)?
         self.read(span.start + 2, expand(raw))
     }
-    fn extended(self: Self, span: frame.Span) -> Option<i64> {
+    fn extended(self: Self, span: der.Span) -> Option<i64> {
         early span.size() != wide => Option.none
         early self.data[span.end - 1] != Mark.tail.raw() => Option.none
         const value = self.four(span.start)?
@@ -146,10 +146,10 @@ fn expand(raw: u32) -> u32 {
     Scale.next.raw() + raw
 }
 
-pub fn parse(data: &[u8], item: frame.Item) -> Option<i64> {
+pub fn parse(data: &[u8], item: der.Item) -> Option<i64> {
     const text = Text { data }
-    early item.tag == frame.Tag.short.raw() => text.compact(item.body)
-    early item.tag == frame.Tag.wide.raw() => text.extended(item.body)
+    early item.tag == der.Tag.short.raw() => text.compact(item.body)
+    early item.tag == der.Tag.wide.raw() => text.extended(item.body)
     Option.none
 }
 

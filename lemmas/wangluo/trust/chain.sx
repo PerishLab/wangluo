@@ -1,4 +1,4 @@
-import wangluo.trust.{clock, extend, frame, guard, paper, verify}
+import wangluo.trust.{certificate, clock, der, extend, guard, verify}
 
 pub const limit: usize = 8
 const slots: usize = 32
@@ -22,7 +22,7 @@ Verdict : Copy {}
 
 pub view Bundle {
     pub data: &[u8]
-    pub spans: &[frame.Span]
+    pub spans: &[der.Span]
 }
 
 Bundle : Copy {}
@@ -89,15 +89,15 @@ fn equal(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
-fn leaf(bytes: &[u8], item: paper.Paper, host: &[u8], now: u64) -> u8 {
+fn leaf(bytes: &[u8], item: certificate.Certificate, host: &[u8], now: u64) -> u8 {
     early !clock.active(item.identity.window.start, item.identity.window.end, now) => Verdict.stale.raw()
     early !guard.host(bytes, item.detail, host) => Verdict.host.raw()
-    early item.detail.has(extend.Flag.role) && !item.detail.has(extend.Flag.server) => Verdict.scope.raw()
+    early item.detail.has(extend.Flag.eku) && !item.detail.has(extend.Flag.server) => Verdict.scope.raw()
     early item.detail.has(extend.Flag.scope) && !item.detail.uses(extend.Scope.sign) => Verdict.scope.raw()
     Verdict.valid.raw()
 }
 
-fn policy(item: paper.Paper, below: usize, now: u64) -> u8 {
+fn policy(item: certificate.Certificate, below: usize, now: u64) -> u8 {
     early !clock.active(item.identity.window.start, item.identity.window.end, now) => Verdict.stale.raw()
     early !item.detail.has(extend.Flag.parent) => Verdict.core.raw()
     early item.detail.has(extend.Flag.limit) && below > item.detail.limit.into<usize>() => Verdict.core.raw()
@@ -147,7 +147,7 @@ Request : Self {
         }
         false
     }
-    fn direct(self: Self, item: paper.Paper) -> u8 {
+    fn direct(self: Self, item: certificate.Certificate) -> u8 {
         for index in 0..self.roots.spans.len() {
             const span = self.roots.spans[index]
             const root = &self.roots.data[span.start..span.end]
@@ -161,15 +161,15 @@ Request : Self {
     }
     fn anchor(self: Self, stack: &Stack, state: &var State) -> bool {
         const body = self.slice(stack.slot[stack.top])
-        const current = paper.parse(body).paper
+        const current = certificate.parse(body).certificate
         const below = stack.below[stack.top]
         for index in 0..self.roots.spans.len() {
             const span = self.roots.spans[index]
             const root = &self.roots.data[span.start..span.end]
-            const parsed = paper.parse(root)
+            const parsed = certificate.parse(root)
             early parsed.state != extend.Status.valid.raw() => continue
-            const found = parsed.paper
-            early !frame.same(body, current.identity.parent, root, found.identity.owner) => continue
+            const found = parsed.certificate
+            early !der.same(body, current.identity.parent, root, found.identity.owner) => continue
             const signer = verify.Signer { data: root, key: found.identity.key }
             const target = verify.Target { data: body, proof: current.proof }
             const signed = signer.check(target)
@@ -183,7 +183,7 @@ Request : Self {
     fn step(self: Self, stack: &var Stack, state: &var State) -> bool {
         const depth = stack.top
         const body = self.slice(stack.slot[depth])
-        const current = paper.parse(body).paper
+        const current = certificate.parse(body).certificate
         const count = self.extra.spans.len()
         loop {
             const index = stack.next[depth]
@@ -191,10 +191,10 @@ Request : Self {
             stack.next[depth] = index + 1
             const span = self.extra.spans[index]
             const next = &self.extra.data[span.start..span.end]
-            const parsed = paper.parse(next)
+            const parsed = certificate.parse(next)
             early parsed.state != extend.Status.valid.raw() && state.note(status(parsed.state)) => continue
-            const found = parsed.paper
-            early !frame.same(body, current.identity.parent, next, found.identity.owner) => continue
+            const found = parsed.certificate
+            early !der.same(body, current.identity.parent, next, found.identity.owner) => continue
             const seen = state.used[index] != 0 || self.visited(stack, next)
             early seen && state.note(Verdict.cycle.raw()) => continue
             const signer = verify.Signer { data: next, key: found.identity.key }
@@ -206,15 +206,15 @@ Request : Self {
             early depth >= limit && state.note(Verdict.depth.raw()) => continue
             state.used[index] = 1
             state.steps += 1
-            const same = frame.same(next, found.identity.owner, next, found.identity.parent)
+            const same = der.same(next, found.identity.owner, next, found.identity.parent)
             stack.push(index, increment(same))
             break true
         }
     }
     pub fn check(self: Self, now: u64) -> Verdict {
-        const parsed = paper.parse(self.leaf)
+        const parsed = certificate.parse(self.leaf)
         early parsed.state != extend.Status.valid.raw() => decode(status(parsed.state))
-        const item = parsed.paper
+        const item = parsed.certificate
         const first = leaf(self.leaf, item, self.host, now)
         early first != Verdict.valid.raw() => decode(first)
         const matched = self.direct(item)

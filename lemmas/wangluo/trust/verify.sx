@@ -1,79 +1,46 @@
 import enigma.curve.edwards
 import enigma.verify.{modulus, padding, salt, signature}
-import wangluo.trust.{frame, paper, scheme}
-
-const width: usize = 32
-const pair: usize = 64
+import wangluo.trust.{certificate, der, scheme}
 
 pub view Signer {
     pub data: &[u8]
-    pub key: paper.Key
+    pub key: certificate.Key
 }
 
 Signer : Copy {}
 
 pub view Target {
     pub data: &[u8]
-    pub proof: paper.Proof
+    pub proof: certificate.Proof
 }
 
 Target : Copy {}
 
-fn copy(data: &[u8], span: frame.Span, target: &var [u8], offset: usize) -> bool {
-    const length = span.size()
-    early length == 0 || length > width => false
-    const lead = width - length
-    for index in 0..length {
-        target[offset + lead + index] = data[span.start + index]
-    }
-    true
-}
-
-fn scalar(code: &[u8], output: &var [u8; 64]) -> Option<bool> {
-    let outer = frame.Reader.from(code)
-    const list = outer.expect(frame.Tag.sequence.raw())?
-    early !outer.done() => Option.none
-    let reader = outer.child(list)
-    const first = reader.expect(frame.Tag.integer.raw())?
-    const next = reader.expect(frame.Tag.integer.raw())?
-    early !reader.done() => Option.none
-    const source = frame.Source { data: code }
-    const left = source.integer(first)?
-    const right = source.integer(next)?
-    early !copy(code, left, output, 0) => Option.none
-    early !copy(code, right, output, width) => Option.none
-    Option.some(true)
-}
-
 Signer : Self {
-    fn prime(self: Self, target: Target) -> bool {
+    fn ecdsa(self: Self, target: Target) -> bool {
         const public = &self.data[self.key.body.start..self.key.body.end]
         const message = &target.data[target.proof.body.start..target.proof.body.end]
         const code = &target.data[target.proof.code.start..target.proof.code.end]
-        let raw: [u8; pair] = [0; pair]
-        const ready = switch scalar(code, &var raw) {
-            Option.some(value) => value
-            Option.none => false
-        }
-        early !ready => false
+        let raw: [u8; der.capacity] = [0; der.capacity]
+        early !der.pair(code, &var raw) => false
         signature.verify(public, message, &raw)
     }
-    fn factor(self: Self, target: Target) -> bool {
+    fn rsa(self: Self, target: Target) -> bool {
         const message = &target.data[target.proof.body.start..target.proof.body.end]
         const code = &target.data[target.proof.code.start..target.proof.code.end]
         const key = modulus.Key { modulus: &self.data[self.key.body.start..self.key.body.end], exponent: &self.data[self.key.extra.start..self.key.extra.end] }
-        early target.proof.scheme == scheme.Sign.short.raw() => padding.short(message, code, key)
-        early target.proof.scheme == scheme.Sign.long.raw() => padding.long(message, code, key)
-        early target.proof.scheme == scheme.Sign.salt.raw() => salt.short(message, code, key)
-        early target.proof.scheme == scheme.Sign.wide.raw() => salt.long(message, code, key)
+        early target.proof.scheme == scheme.Rsa.short.raw() => padding.short(message, code, key)
+        early target.proof.scheme == scheme.Rsa.long.raw() => padding.long(message, code, key)
+        early target.proof.scheme == scheme.Pss.short.raw() => salt.short(message, code, key)
+        early target.proof.scheme == scheme.Pss.long.raw() => salt.long(message, code, key)
         false
     }
     pub fn check(self: Self, target: Target) -> bool {
         const message = &target.data[target.proof.body.start..target.proof.body.end]
         const code = &target.data[target.proof.code.start..target.proof.code.end]
-        early target.proof.scheme == scheme.Sign.twist.raw() && self.key.kind == scheme.Public.twist.raw() => edwards.verify(&self.data[self.key.body.start..self.key.body.end], message, code)
-        early target.proof.scheme == scheme.Sign.prime.raw() && self.key.kind == scheme.Public.prime.raw() => self.prime(target)
-        early self.key.kind != scheme.Public.factor.raw() => false
-        self.factor(target)
+        early target.proof.scheme == scheme.Sign.edwards.raw() && self.key.kind == scheme.Public.edwards.raw() => edwards.verify(&self.data[self.key.body.start..self.key.body.end], message, code)
+        early target.proof.scheme == scheme.Sign.ecdsa.raw() && self.key.kind == scheme.Public.ecdsa.raw() => self.ecdsa(target)
+        early self.key.kind != scheme.Public.rsa.raw() => false
+        self.rsa(target)
     }
 }

@@ -1,4 +1,4 @@
-import wangluo.client.{channel, port, route}
+import wangluo.client.{channel, port, uri}
 import wangluo.secure.alert
 import wangluo.trust.chain
 import wangluo.wire.token
@@ -17,7 +17,7 @@ Flag : Copy {}
 pub view Dial {
     pub host: &[u8]
     pub address: port.Address
-    pub protocol: &[u8]
+    pub alpn: &[u8]
     pub roots: chain.Bundle
     pub due: u64
 }
@@ -68,14 +68,14 @@ Pool : Self {
             channel: channel.Channel.create(),
         }
     }
-    pub fn match(self: &Self, origin: route.Origin) -> bool {
+    pub fn match(self: &Self, origin: uri.Origin) -> bool {
         const open = token.has(self.meta.flags, Flag.open.raw())
         const keep = token.has(self.meta.flags, Flag.keep.raw())
         early !open || !keep || !live(&self.channel) => false
-        const current = route.Origin { host: &self.host[..self.meta.used], port: self.meta.port }
-        route.same(current, origin)
+        const current = uri.Origin { host: &self.host[..self.meta.used], port: self.meta.port }
+        uri.same(current, origin)
     }
-    pub fn reuse(self: &var Self, origin: route.Origin) -> bool {
+    pub fn reuse(self: &var Self, origin: uri.Origin) -> bool {
         early !self.match(origin) => false
         self.meta.flags = self.meta.flags | Flag.reused.raw()
         self.meta.uses += 1
@@ -94,12 +94,12 @@ Pool : Self {
     }
     pub fn connect(self: &var Self, wire: &var port.Wire, meter: &var port.Meter, dial: Dial) -> u8 {
         early dial.host.len() == 0 || dial.host.len() > limit || dial.address.port == 0 => port.Error.invalid.raw()
-        const origin = route.Origin { host: dial.host, port: dial.address.port }
+        const origin = uri.Origin { host: dial.host, port: dial.address.port }
         early self.reuse(origin) => port.Error.none.raw()
         self.reset(wire, dial.due)
         const linked = wire.connect(dial.address, dial.due)
         early linked != port.Error.none.raw() => linked
-        const policy = channel.Policy { host: dial.host, protocol: dial.protocol, roots: dial.roots, due: dial.due }
+        const policy = channel.Policy { host: dial.host, alpn: dial.alpn, roots: dial.roots, due: dial.due }
         const opened = (Live { channel: &var self.channel }).start(wire, meter, policy)
         early opened != port.Error.none.raw() => opened
         self.store(dial.host, dial.address.port)
@@ -126,8 +126,8 @@ Pool : Self {
         self.meta.port = 0
         self.meta.flags = 0
     }
-    pub fn origin(self: &Self) -> route.Origin {
-        route.Origin { host: &self.host[..self.meta.used], port: self.meta.port }
+    pub fn origin(self: &Self) -> uri.Origin {
+        uri.Origin { host: &self.host[..self.meta.used], port: self.meta.port }
     }
     pub fn host(self: &Self, output: &var [u8]) -> Option<usize> {
         early !token.has(self.meta.flags, Flag.open.raw()) || output.len() < self.meta.used => Option.none
@@ -154,8 +154,8 @@ Pool : Self {
         const active = &self.channel
         active.error()
     }
-    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+    pub fn alpn(self: &Self, output: &var [u8]) -> usize {
         const active = &self.channel
-        active.protocol(output)
+        active.alpn(output)
     }
 }

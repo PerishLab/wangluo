@@ -1,8 +1,8 @@
 import wangluo.endpoint
-import wangluo.name.{head, label, query}
+import wangluo.name.{dns, head, label}
 
 pub struct Slot {
-    pub kind: query.Kind
+    pub kind: dns.Kind
     pub life: u32
     pub rest: usize
     pub four: endpoint.Four
@@ -104,34 +104,34 @@ pub fn after(bytes: &[u8], item: head.Head) -> Option<usize> {
 fn alias(bytes: &[u8], sink: &var label.Sink, meta: Meta) -> Option<Record> {
     const name = sink.take(&bytes[..meta.rest], meta.at)?
     early name.rest != meta.rest => Option.none
-    const slot = Slot { kind: query.Kind.alias, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
+    const slot = Slot { kind: dns.Kind.alias, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
     Option.some(Record { slot, owner: blank(0), alias: name })
 }
 
 fn address(wire: Wire, meta: Meta) -> Option<Record> {
     early meta.rest - meta.at != span(Width.host) => Option.none
     const four = wire.quad(meta.at)?
-    const slot = Slot { kind: query.Kind.four, life: meta.life, rest: meta.rest, four, six: endpoint.Six { segments: [0; 8] } }
+    const slot = Slot { kind: dns.Kind.four, life: meta.life, rest: meta.rest, four, six: endpoint.Six { segments: [0; 8] } }
     Option.some(Record { slot, owner: blank(0), alias: blank(0) })
 }
 
 fn remote(wire: Wire, meta: Meta) -> Option<Record> {
     early meta.rest - meta.at != span(Width.six) => Option.none
     const six = wire.wide(meta.at)?
-    const slot = Slot { kind: query.Kind.six, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six }
+    const slot = Slot { kind: dns.Kind.six, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six }
     Option.some(Record { slot, owner: blank(0), alias: blank(0) })
 }
 
 fn load(bytes: &[u8], sink: &var label.Sink, meta: Meta) -> Option<Record> {
-    early meta.class != query.Class.site.raw() => Option.some(unknown(meta))
-    early meta.kind == query.Kind.four.raw() => address(Wire { bytes }, meta)
-    early meta.kind == query.Kind.six.raw() => remote(Wire { bytes }, meta)
-    early meta.kind == query.Kind.alias.raw() => alias(bytes, sink, meta)
+    early meta.class != dns.Class.site.raw() => Option.some(unknown(meta))
+    early meta.kind == dns.Kind.four.raw() => address(Wire { bytes }, meta)
+    early meta.kind == dns.Kind.six.raw() => remote(Wire { bytes }, meta)
+    early meta.kind == dns.Kind.alias.raw() => alias(bytes, sink, meta)
     Option.some(unknown(meta))
 }
 
 fn unknown(meta: Meta) -> Record {
-    const slot = Slot { kind: query.Kind.other, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
+    const slot = Slot { kind: dns.Kind.other, life: meta.life, rest: meta.rest, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
     Record { slot, owner: blank(0), alias: blank(0) }
 }
 

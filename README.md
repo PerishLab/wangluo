@@ -16,6 +16,8 @@
 
 ## 命名空间与模块契约
 
+根 `simplex.toml` 的 `terms` 登记 18 个单字。协议入口使用 `dns`、`tls`、`http`、`sse` 和 `uri`，TLS 握手使用 `sni`、`alpn` 和 `hkdf`，证书解析使用 `der`、`pem`、`oid`、`san` 和 `eku`，验签使用 `ecdsa`、`edwards`（Ed25519）、`rsa` 和 `pss`。根模块名为 `wangluo`。
+
 ### 顶层与 `name/`（N1 域名解析）
 
 保留 `lemmas/wangluo/endpoint.sx` 位于顶层，DNS 与主机解析子系统收纳于 `lemmas/wangluo/name/`，不含宿主 `net` / `clock` / `entropy` 副作用。
@@ -28,7 +30,7 @@
 | `name.book` | 解析器配置：对端、搜索后缀、`dots` 与 `tries` |
 | `name.label` | 域名标签编解码、压缩指针跳转与有界合法性 |
 | `name.head` | DNS 报文头扫描、写出与 TCP 长度成帧 |
-| `name.query` | 查询类型/类与问题区段编码 |
+| `name.dns` | 查询类型/类与问题区段编码 |
 | `name.reply` | 应答记录与分段扫描 |
 | `name.answer` | 地址抽取与有界槽位保存/装载 |
 | `name.seek` | 有界解析状态机：候选、查询、跟随、深度与环路失败 |
@@ -39,14 +41,14 @@
 
 | 模块 | 契约 |
 | --- | --- |
-| `trust.frame` | 零回溯严格 ASN.1 DER TLV 读取与最短长度、`BOOLEAN`/`INTEGER`/`BIT STRING`/`OID` 规范校验 |
+| `trust.der` | 零回溯严格 ASN.1 DER TLV 读取与最短长度、`BOOLEAN`/`INTEGER`/`BIT STRING`/`OID` 规范校验，`Source.fixed` 将非零 `INTEGER` 转为定宽大端，`pair` 将完整的 ECDSA P-256 DER 签名转换为 64 字节 |
 | `trust.clock` | RFC 5280 `UTCTime`（`1950..2049`）与严格 `Z` 结尾 `GeneralizedTime` 纪元秒解析及有效期判定 |
 | `trust.scheme` | 签名与公钥 `AlgorithmIdentifier` 严格解析（Ed25519、ECDSA P-256、RSA PKCS#1 v1.5 SHA-256/512、RSA-PSS SHA-256/512；拒止 MD5/SHA-1 与未支持算法） |
 | `trust.extend` | X.509 v3 扩展解析：`BasicConstraints`、`KeyUsage`、`ExtendedKeyUsage`、`SubjectAltName`，重复 OID 拒绝与未知 `critical` 扩展 fail-closed 拒绝 |
-| `trust.paper` | X.509 v3 证书解析：原始 `tbsCertificate` 切片捕获、版本与扩展约束、TBS/外层算法一致校验、DN 与 SPKI 提取 |
-| `trust.verify` | 对接 `perish/enigma` 执行 Ed25519、ECDSA P-256（含 DER `(r, s)` 标量转换）、RSA PKCS#1 v1.5 与 RSA-PSS 真实密码学验签 |
+| `trust.certificate` | X.509 v3 证书解析：原始 `tbsCertificate` 切片捕获、版本与扩展约束、TBS/外层算法一致校验、DN 与 SPKI 提取 |
+| `trust.verify` | 对接 `perish/enigma` 执行 Ed25519、ECDSA P-256（经 `der.pair` 转换）、RSA PKCS#1 v1.5 与 RSA-PSS 真实密码学验签 |
 | `trust.guard` | RFC 6125 / WebPKI `SubjectAltName` 主机名匹配（绝不回退 CN；单层最左通配符 `*.example.com`；裸 IP 仅精确匹配 `iPAddress`） |
-| `trust.armor` | 基于 `wenzi.base` 的严格 PEM `CERTIFICATE` 块与多证书信任锚集合加载器（拒绝损坏 Base64 与尾部垃圾） |
+| `trust.pem` | 基于 `wenzi.base` 的严格 PEM `CERTIFICATE` 块与多证书信任锚集合加载器（拒绝损坏 Base64 与尾部垃圾） |
 | `trust.chain` | 有界证书路径构建与逐级验签引擎（最大链深 8、环路检测、显式外部 `now: u64`、CA 约束与叶子 `serverAuth` / 签名用途核验） |
 
 ### `secure/`（N3 唯 TLS 1.3 Sans-I/O 引擎与 QUIC 密钥导出接缝）
@@ -57,14 +59,16 @@
 | --- | --- |
 | `secure.alert` | TLS 1.3 协议常量、警报编码、HRR 特殊随机与 RFC 8446 §4.1.3 降级哨兵判定、常量时间比对与敏感内存清零擦除 |
 | `secure.digest` | 转录哈希状态机，支持 `HelloRetryRequest` 时按 RFC 8446 §4.4.1 将首条 `ClientHello` 折叠为 `message_hash (0xFE)` |
-| `secure.schedule` | RFC 8446 §7.1 `HKDF-Expand-Label` / `Derive-Secret` 密钥调度器、`KeyUpdate` 流量密钥自举演进及 RFC 9001 QUIC `quic key`/`quic iv`/`quic hp` 导出接缝 |
+| `secure.hkdf` | RFC 8446 §7.1 `HKDF-Expand-Label` / `Derive-Secret` 密钥调度器、`KeyUpdate` 流量密钥自举演进及 RFC 9001 QUIC `quic key`/`quic iv`/`quic hp` 导出接缝 |
 | `secure.cipher` | TLS 1.3 AEAD 记录层保护（AES-128-GCM / ChaCha20-Poly1305、64 位序列号防溢出与 nonce 异或、内层去零填充与全零拒绝、验签失败即刻擦除） |
 | `secure.record` | `TLSPlaintext` / `TLSCiphertext` 边界扫描（严格限制 `<= 16384 + 256`）、明文/加密成帧与警报编码输出 |
 | `secure.offer` | 确定性 `ClientHello` 构造（显式注入 `random` 与 X25519 私钥，裸 IP 自动省略 SNI）与严格 `ServerHello` / `HelloRetryRequest` 校验 |
-| `secure.message` | `EncryptedExtensions`、`Certificate`、`CertificateVerify`（拒绝 RSA PKCS#1 v1.5）、`Finished`、`NewSessionTicket` 与 `KeyUpdate` 编解码与验签 |
-| `secure.state` | 握手事件掩码、外部策略视图（`host` / `protocol` / `roots` / `now`）与 `wangluo.trust` 裁决到 TLS Alert 的确定性映射 |
+| `secure.message` | `EncryptedExtensions`、`Certificate`、`CertificateVerify`（经 `trust.verify.Signer.check` 验签，拒绝 RSA PKCS#1 v1.5）、`Finished`、`NewSessionTicket` 与 `KeyUpdate` 编解码与验签 |
+| `secure.state` | 握手事件掩码、外部策略视图（`host` / `alpn` / `roots` / `now`）与 `wangluo.trust` 裁决到 TLS Alert 的确定性映射 |
 | `secure.engine` | 与记录层解耦的纯握手状态机与流量密钥提供者（独立吐出 `Early` / `Handshake` / `Application` 流量秘密、`exporter_master_secret` 与 QUIC 密钥材料） |
-| `secure.client` | 端到端 Sans-I/O TLS 1.3 记录层客户端（兼容中间 `CCS`、合并握手记录拆帧、双向 `KeyUpdate`、优雅 `close_notify` 及终态错误锁死与擦除） |
+| `secure.tls` | 端到端 Sans-I/O TLS 1.3 记录层客户端（兼容中间 `CCS`、合并握手记录拆帧、双向 `KeyUpdate`、优雅 `close_notify` 及终态错误锁死与擦除） |
+
+`scheme.Rsa` 指 RSA PKCS#1 v1.5，`scheme.Pss` 指 RSA-PSS。`alert.Rsa` 和 `alert.Pss` 分别表示 TLS 的 `rsa_pss_rsae` 与 `rsa_pss_pss` 签名方案。这四个枚举的 `short` 和 `long` 分别对应 SHA-256 和 SHA-512。
 
 ### `wire/`（N4 HTTP/1.1 Sans-I/O 成帧、防走私与 SSE 增量解析）
 
@@ -78,8 +82,8 @@
 | `wire.guard` | RFC 9112 §6 响应定界与防走私裁决（`TE + CL` 共存即刻 fail-closed 拒绝、多值/带符号/前导零/溢出 `CL` 拒绝、非末位/重复/未知 `TE` 拒绝、`HEAD`/`1xx`/`204`/`304` 零长体与 Keep-Alive 可复用判定） |
 | `wire.header` | 任意字节分片边界下的增量响应状态行与首部块解析器（有界最大 16 KiB / 64 行，拒绝 `obs-fold`、冒号前空白、裸 CR/LF 与 NUL，支持零重分配复用） |
 | `wire.chunk` | RFC 9112 §7.1 增量 `chunked` 解码器（防溢出十六进制块长、合规跳过 `;chunk-ext` 并拒裸 CR/LF、精确消费块尾 CRLF 与有界 trailer，保留粘包后续响应字节） |
-| `wire.client` | 端到端 Sans-I/O HTTP/1.1 响应客户端状态机（跳过有界 `1xx` 中间响应、流式交付定长/分块/EOF 消息体、仅在完整读尽且协议允许保活时返回 `reuse = true` 并支持同连接连续复用） |
-| `wire.event` | WHATWG SSE（`text/event-stream`）增量读取器（跨分片 UTF-8 BOM 跳过、完整处理 `CRLF`/`LF`/独立 `CR` 且跨片 `\r`\|`\n` 零双触发、注释忽略、单前导空格剥离、多行 `data:` 拼接、跨事件持久 `last_event_id`、`retry` 与 `[DONE]` 判定） |
+| `wire.http` | 端到端 Sans-I/O HTTP/1.1 响应客户端状态机（跳过有界 `1xx` 中间响应、流式交付定长/分块/EOF 消息体、仅在完整读尽且协议允许保活时返回 `reuse = true` 并支持同连接连续复用） |
+| `wire.sse` | WHATWG SSE（`text/event-stream`）增量读取器（跨分片 UTF-8 BOM 跳过、完整处理 `CRLF`/`LF`/独立 `CR` 且跨片 `\r`\|`\n` 零双触发、注释忽略、单前导空格剥离、多行 `data:` 拼接、跨事件持久 `last_event_id`、`retry` 与 `[DONE]` 判定） |
 
 ### `object/`（N5 AWS S3 / R2 SigV4 签名与 Create-Only CAS 状态机）
 
@@ -105,8 +109,8 @@
 | --- | --- |
 | `client.port` | 统一错误码 `Error`、地址与读写结果模型，以及可注入接口 `Wire`（字节流）、`Packet`（UDP/TCP DNS 报文）与 `Meter`（墙钟/单调钟/熵源）和 UTC 纪元秒到 `YYYYMMDDTHHMMSSZ` 转换 |
 | `client.resolve` | 串联 `wangluo.name` 的有界域名解析编排器（裸 IP 直连、`/etc/hosts` 优先、UDP/TCP DNS 查询与 CNAME/A/AAAA 有界解析及截止期收敛） |
-| `client.route` | 严格 `https://` URL 解析、`Origin` 同源比对、有界重定向目标校验（物理阻断 `http://` 降级、跨源、跨端口、用户信息 `@` 与片段）及 `Host` 首部格式化 |
-| `client.channel` | 基于 `wangluo.secure.client` 与 `List<u8>` 队列的唯 TLS 1.3 加密通道（显式注入 `Meter` 熵源与墙钟、零豁免证书验链、`close_notify` 优雅关闭与异常擦除） |
+| `client.uri` | 严格 `https://` URL 解析、`Origin` 同源比对、有界重定向目标校验（物理阻断 `http://` 降级、跨源、跨端口、用户信息 `@` 与片段）及 `Host` 首部格式化 |
+| `client.channel` | 基于 `wangluo.secure.tls` 与 `List<u8>` 队列的唯 TLS 1.3 加密通道（显式注入 `Meter` 熵源与墙钟、零豁免证书验链、`close_notify` 优雅关闭与异常擦除） |
 | `client.pool` | 面向同源 HTTPS 会话的 Keep-Alive 连接复用池 `Pool`（同源与协议允许保活时零重连复用，记录复用次数与告警/错误状态） |
 | `client.rest` | 通用 HTTPS REST / JSON 客户端门面 `Agent`（支持 `GET`/`POST`/`PATCH`/`PUT`/`DELETE`、自定义请求头、分块响应与 5 跳有界同源重定向及 `303` 转 `GET`） |
 | `client.stream` | 通用 HTTPS SSE 流式事件门面 `Stream`（在 TLS 1.3 + HTTP/1.1 分块流上增量拉取 `event` / `data` / `id` / `retry` 与 `[DONE]`，直接支撑大模型流式外呼） |

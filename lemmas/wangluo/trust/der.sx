@@ -4,7 +4,7 @@ pub enum Tag: u8 {
     bits = 0x03
     octets = 0x04
     null = 0x05
-    object = 0x06
+    oid = 0x06
     short = 0x17
     wide = 0x18
     sequence = 0x30
@@ -22,10 +22,10 @@ Tag : Copy {}
 
 const mask: u8 = 0x1f
 const high: u8 = 0x80
-const low: u8 = 0x7f
 const truth: u8 = 0xff
 const limit: usize = 4
 const shift: usize = 8
+pub const capacity: usize = 64
 
 pub struct Span {
     pub start: usize
@@ -85,7 +85,7 @@ fn measure(data: &[u8], at: usize, end: usize) -> Option<Span> {
     const first = data[at]
     early first < high => Option.some(Span { start: at + 1, end: first.into<usize>() })
     early first == high => Option.none
-    const count = (first & low).into<usize>()
+    const count = (first & (high - 1)).into<usize>()
     early count == 0 || count > limit => Option.none
     early count > end - at - 1 => Option.none
     early data[at + 1] == 0 => Option.none
@@ -171,8 +171,8 @@ Source : Self {
     }
     pub fn integer(self: Self, item: Item) -> Option<Span> {
         early item.tag != Tag.integer.raw() => Option.none
+        early item.body.start >= item.body.end || item.body.end > self.data.len() => Option.none
         const length = item.body.size()
-        early length == 0 => Option.none
         const first = self.data[item.body.start]
         early (first & high) != 0 => Option.none
         early length == 1 => Option.some(item.body)
@@ -180,6 +180,22 @@ Source : Self {
         early first == 0 && (second & high) == 0 => Option.none
         early first == 0 => Option.some(Span { start: item.body.start + 1, end: item.body.end })
         Option.some(item.body)
+    }
+    pub fn fixed(self: Self, item: Item, output: &var [u8]) -> bool {
+        const span = switch self.integer(item) {
+            Option.some(value) => value
+            Option.none => Span { start: 0, end: 0 }
+        }
+        const length = span.size()
+        early length == 0 || length > output.len() || self.data[span.start] == 0 => false
+        const lead = output.len() - length
+        for index in 0..output.len() {
+            output[index] = 0
+        }
+        for index in 0..length {
+            output[lead + index] = self.data[span.start + index]
+        }
+        true
     }
     pub fn small(self: Self, item: Item) -> Option<u64> {
         const span = self.integer(item)?
@@ -211,8 +227,8 @@ Source : Self {
         early value.spare != 0 => Option.none
         Option.some(value.body)
     }
-    pub fn object(self: Self, item: Item) -> Option<Span> {
-        early item.tag != Tag.object.raw() => Option.none
+    pub fn oid(self: Self, item: Item) -> Option<Span> {
+        early item.tag != Tag.oid.raw() => Option.none
         const length = item.body.size()
         early length == 0 => Option.none
         early (self.data[item.body.end - 1] & high) != 0 => Option.none
@@ -223,5 +239,26 @@ Source : Self {
             fresh = (byte & high) == 0
         }
         Option.some(item.body)
+    }
+}
+
+fn scalars(code: &[u8], output: &var [u8; capacity]) -> Option<bool> {
+    let outer = Reader.from(code)
+    const list = outer.expect(Tag.sequence.raw())?
+    early !outer.done() => Option.none
+    let reader = outer.child(list)
+    const first = reader.expect(Tag.integer.raw())?
+    const next = reader.expect(Tag.integer.raw())?
+    early !reader.done() => Option.none
+    const source = Source { data: code }
+    const width = capacity / 2
+    early !source.fixed(first, &var output[..width]) => Option.none
+    Option.some(source.fixed(next, &var output[width..]))
+}
+
+pub fn pair(code: &[u8], output: &var [u8; capacity]) -> bool {
+    switch scalars(code, output) {
+        Option.some(valid) => valid
+        Option.none => false
     }
 }

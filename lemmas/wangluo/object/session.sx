@@ -1,6 +1,6 @@
 import wangluo.object.{mark, order, response}
 import wangluo.secure.alert
-import wangluo.wire.{client, code, request, token}
+import wangluo.wire.{code, http, request, token}
 
 const limit: usize = 16384
 const zero: u8 = 0
@@ -31,25 +31,25 @@ struct State {
 
 pub struct Session {
     head: List<u8>
-    reader: client.Client
+    reader: http.Client
     send: Send
     left: u64
     state: State
 }
 
-fn arm(head: bool, reader: &var client.Client) -> bool {
+fn arm(head: bool, reader: &var http.Client) -> bool {
     reader.begin(head)
 }
 
-fn intake(input: &[u8], output: &var [u8], reader: &var client.Client) -> client.Step {
+fn intake(input: &[u8], output: &var [u8], reader: &var http.Client) -> http.Step {
     reader.feed(input, output)
 }
 
-fn shut(reader: &var client.Client) -> client.Step {
+fn shut(reader: &var http.Client) -> http.Step {
     reader.close()
 }
 
-fn lookup(name: &[u8], output: &var [u8], reader: &client.Client) -> Option<usize> {
+fn lookup(name: &[u8], output: &var [u8], reader: &http.Client) -> Option<usize> {
     reader.find(name, output)
 }
 
@@ -57,7 +57,7 @@ Session : Self {
     pub fn create() -> Session {
         Session {
             head: List.filled(limit, zero),
-            reader: client.Client.create(),
+            reader: http.Client.create(),
             send: Send { used: 0, sent: 0, stage: code.Stage.idle.raw(), mode: code.Body.none.raw() },
             left: 0,
             state: State { stage: code.Stage.idle.raw(), action: mark.Action.read.raw(), fault: mark.Fault.none.raw() },
@@ -114,7 +114,7 @@ Session : Self {
     pub fn sent(self: &Self) -> bool {
         self.send.stage == code.Stage.done.raw()
     }
-    fn failed(self: &var Self, step: client.Step) -> Step {
+    fn failed(self: &var Self, step: http.Step) -> Step {
         self.state.stage = code.Stage.failed.raw()
         self.state.fault = mark.Fault.wire.raw()
         Step {
@@ -130,7 +130,7 @@ Session : Self {
         early ready => response.classify(self.reader.status().status)
         mark.Class.other.raw()
     }
-    fn finish(self: &var Self, step: client.Step) -> Step {
+    fn finish(self: &var Self, step: http.Step) -> Step {
         early step.stage == code.Stage.failed.raw() => self.failed(step)
         self.state.stage = step.stage
         const ready = step.stage == code.Stage.body.raw() || step.stage == code.Stage.done.raw()
