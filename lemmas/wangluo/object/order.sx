@@ -1,0 +1,289 @@
+import wangluo.name.text
+import wangluo.object.{encode, mark, scope, signer}
+import wangluo.secure.alert
+import wangluo.wire.{code, request, token}
+
+const narrow: usize = 4096
+const zero: u8 = 0
+const role: [u8; 2] = [115, 51]
+const empty: [u8; 0] = []
+const none: [code.Span; 0] = []
+
+pub view Order {
+    pub action: u8
+    pub target: mark.Target
+    pub query: code.Table
+    pub headers: code.Table
+    pub body: &[u8]
+    pub time: &[u8]
+}
+
+Order : Copy {}
+
+pub view Route {
+    pub target: mark.Target
+}
+
+Route : Copy {}
+
+pub struct Stream {
+    pub sender: request.Sender
+    pub fault: u8
+    pub valid: bool
+}
+
+fn named(bytes: &[u8]) -> bool {
+    early bytes.len() == 0 => false
+    for index in 0..bytes.len() {
+        early !encode.safe(bytes[index]) => false
+    }
+    true
+}
+
+fn bare(key: &[u8], output: &var [u8]) -> Option<usize> {
+    early output.len() < key.len() + 1 => Option.none
+    output[0] = mark.Byte.slash.raw()
+    alert.copy(key, &var output[1..key.len() + 1])
+    Option.some(key.len() + 1)
+}
+
+fn copy(source: &[u8], output: &var [u8]) -> Option<usize> {
+    let pack = scope.Pack { at: 0 }
+    early !pack.emit(source, output) => Option.none
+    Option.some(pack.at)
+}
+
+Route : Self {
+    pub fn host(self: Self, output: &var [u8]) -> Option<usize> {
+        early !named(self.target.bucket) || !token.host(self.target.endpoint, false) => Option.none
+        early self.target.style == mark.Style.path.raw() => copy(self.target.endpoint, output)
+        early self.target.style != mark.Style.host.raw() => Option.none
+        const width = self.target.bucket.len() + 1 + self.target.endpoint.len()
+        early output.len() < width => Option.none
+        alert.copy(self.target.bucket, &var output[..self.target.bucket.len()])
+        output[self.target.bucket.len()] = mark.Byte.dot.raw()
+        alert.copy(self.target.endpoint, &var output[self.target.bucket.len() + 1..width])
+        early !token.host(&output[..width], false) => Option.none
+        Option.some(width)
+    }
+    pub fn raw(self: Self, output: &var [u8]) -> Option<usize> {
+        early !named(self.target.bucket) => Option.none
+        early self.target.style == mark.Style.host.raw() => bare(self.target.key, output)
+        early self.target.style != mark.Style.path.raw() => Option.none
+        early self.target.key.len() == 0 => bare(self.target.bucket, output)
+        const span = self.target.bucket.len() + 1
+        const total = span + 1 + self.target.key.len()
+        early output.len() < total => Option.none
+        output[0] = mark.Byte.slash.raw()
+        alert.copy(self.target.bucket, &var output[1..span])
+        output[span] = mark.Byte.slash.raw()
+        alert.copy(self.target.key, &var output[span + 1..total])
+        Option.some(total)
+    }
+    pub fn resource(self: Self, output: &var [u8]) -> Option<usize> {
+        let temp = List.filled(narrow, zero)
+        const width = self.raw(&var temp[..narrow])?
+        encode.path(&temp[..width], output)
+    }
+}
+
+fn blocked(name: &[u8], create: bool) -> bool {
+    const host: [u8; 4] = [104, 111, 115, 116]
+    const hash: [u8; 20] = [120, 45, 97, 109, 122, 45, 99, 111, 110, 116, 101, 110, 116, 45, 115, 104, 97, 50, 53, 54]
+    const stamp: [u8; 10] = [120, 45, 97, 109, 122, 45, 100, 97, 116, 101]
+    const session: [u8; 20] = [120, 45, 97, 109, 122, 45, 115, 101, 99, 117, 114, 105, 116, 121, 45, 116, 111, 107, 101, 110]
+    const permit: [u8; 13] = [97, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110]
+    const size: [u8; 14] = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]
+    const coding: [u8; 17] = [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103]
+    const absent: [u8; 13] = [105, 102, 45, 110, 111, 110, 101, 45, 109, 97, 116, 99, 104]
+    const match: [u8; 8] = [105, 102, 45, 109, 97, 116, 99, 104]
+    early text.equal(name, &host) || text.equal(name, &hash) || text.equal(name, &stamp) => true
+    early text.equal(name, &session) || text.equal(name, &permit) => true
+    early text.equal(name, &size) || text.equal(name, &coding) => true
+    create && (text.equal(name, &absent) || text.equal(name, &match))
+}
+
+fn method(action: u8, output: &var [u8]) -> Option<usize> {
+    const get: [u8; 3] = [71, 69, 84]
+    const head: [u8; 4] = [72, 69, 65, 68]
+    const put: [u8; 3] = [80, 85, 84]
+    early action == mark.Action.read.raw() => copy(&get, output)
+    early action == mark.Action.head.raw() => copy(&head, output)
+    early action == mark.Action.create.raw() => copy(&put, output)
+    Option.none
+}
+
+fn check(order: Order) -> u8 {
+    const valid = order.action == mark.Action.read.raw() || order.action == mark.Action.head.raw() || order.action == mark.Action.create.raw()
+    early !valid => mark.Fault.state.raw()
+    const create = order.action == mark.Action.create.raw()
+    early !create && order.body.len() > 0 => mark.Fault.state.raw()
+    early create && order.target.key.len() == 0 => mark.Fault.scope.raw()
+    for index in 0..order.headers.spans.len() {
+        const span = order.headers.spans[index]
+        early span.start > span.end || span.end > order.headers.data.len() => mark.Fault.header.raw()
+        early span.value > span.stop || span.stop > order.headers.data.len() => mark.Fault.header.raw()
+        const name = &order.headers.data[span.start..span.end]
+        const value = &order.headers.data[span.value..span.stop]
+        early !token.word(name) || !token.clean(value) || blocked(name, create) => mark.Fault.header.raw()
+    }
+    mark.Fault.none.raw()
+}
+
+fn extra(order: Order, spans: &var [code.Span]) -> Option<scope.Bank> {
+    const absent: [u8; 13] = [73, 102, 45, 78, 111, 110, 101, 45, 77, 97, 116, 99, 104]
+    const star: [u8; 1] = [mark.Byte.star.raw()]
+    const size: [u8; 14] = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]
+    let bank = scope.Bank.create()
+    early !bank.copy(order.headers, spans) => Option.none
+    early order.action != mark.Action.create.raw() => Option.some(bank)
+    early !bank.add(&absent, &star, spans) => Option.none
+    let digits: [u8; 20] = [0; 20]
+    const width = token.number(order.body.len().into<u64>(), &var digits)?
+    early !bank.add(&size, &digits[..width], spans) => Option.none
+    Option.some(bank)
+}
+
+fn attach(grant: mark.Credential, order: Order, proof: &signer.Proof, spans: &var [code.Span]) -> Option<scope.Bank> {
+    const absent: [u8; 13] = [73, 102, 45, 78, 111, 110, 101, 45, 77, 97, 116, 99, 104]
+    const star: [u8; 1] = [mark.Byte.star.raw()]
+    const hash: [u8; 20] = [120, 45, 97, 109, 122, 45, 99, 111, 110, 116, 101, 110, 116, 45, 115, 104, 97, 50, 53, 54]
+    const stamp: [u8; 10] = [120, 45, 97, 109, 122, 45, 100, 97, 116, 101]
+    const session: [u8; 20] = [120, 45, 97, 109, 122, 45, 115, 101, 99, 117, 114, 105, 116, 121, 45, 116, 111, 107, 101, 110]
+    const permit: [u8; 13] = [65, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110]
+    let bank = scope.Bank.create()
+    early !bank.copy(order.headers, spans) => Option.none
+    early order.action == mark.Action.create.raw() && !bank.add(&absent, &star, spans) => Option.none
+    early !bank.add(&hash, proof.digest(), spans) => Option.none
+    early !bank.add(&stamp, order.time, spans) => Option.none
+    early !bank.maybe(&session, grant.token, spans) => Option.none
+    early !bank.add(&permit, proof.permit(), spans) => Option.none
+    Option.some(bank)
+}
+
+fn blank() -> request.Sender {
+    const plan = request.Plan {
+        method: &empty,
+        target: &empty,
+        host: &empty,
+        headers: code.Table { data: &empty, spans: &none },
+        mode: code.Body.none.raw(),
+    }
+    request.Sender.open(plan, 0)
+}
+
+Order : Self {
+    pub fn sign(self: Self, grant: mark.Credential) -> signer.Proof {
+        const error = check(self)
+        early error != mark.Fault.none.raw() => signer.reject(error)
+        let verb: [u8; 4] = [0; 4]
+        const wide = switch method(self.action, &var verb) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early wide == 0 => signer.reject(mark.Fault.state.raw())
+        const route = Route { target: self.target }
+        let peer = List.filled(narrow, zero)
+        const width = switch route.host(&var peer[..narrow]) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early width == 0 => signer.reject(mark.Fault.scope.raw())
+        let path = List.filled(narrow, zero)
+        const size = switch route.raw(&var path[..narrow]) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early size == 0 => signer.reject(mark.Fault.scope.raw())
+        let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
+        const bank = switch extra(self, &var spans) {
+            Option.some(built) => built
+            Option.none => scope.Bank.empty()
+        }
+        const need = self.headers.spans.len() > 0 || self.action == mark.Action.create.raw()
+        early need && bank.count == 0 => signer.reject(mark.Fault.limit.raw())
+        const headers = code.Table { data: &bank.store[..bank.used], spans: &spans[..bank.count] }
+        const claim = signer.Claim { grant, role: &role, time: self.time }
+        const input = signer.Input {
+            method: &verb[..wide],
+            path: &path[..size],
+            query: self.query,
+            host: &peer[..width],
+            headers,
+            body: self.body,
+        }
+        signer.sign(claim, input)
+    }
+    pub fn head(self: Self, grant: mark.Credential, output: &var [u8]) -> mark.Outcome {
+        const error = check(self)
+        early error != mark.Fault.none.raw() => mark.Outcome.fail(error)
+        const route = Route { target: self.target }
+        let peer = List.filled(narrow, zero)
+        const width = switch route.host(&var peer[..narrow]) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early width == 0 => mark.Outcome.fail(mark.Fault.scope.raw())
+        let proof = self.sign(grant)
+        early !proof.valid() => mark.Outcome.fail(proof.fault())
+        let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
+        const bank = switch attach(grant, self, &proof, &var spans) {
+            Option.some(built) => built
+            Option.none => scope.Bank.empty()
+        }
+        early bank.count == 0 => mark.Outcome.fail(mark.Fault.limit.raw())
+        let verb: [u8; 4] = [0; 4]
+        const count = switch method(self.action, &var verb) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        const mode = token.pick(self.action == mark.Action.create.raw(), code.Body.fixed.raw(), code.Body.none.raw())
+        const plan = request.Plan {
+            method: &verb[..count],
+            target: proof.target(),
+            host: &peer[..width],
+            headers: code.Table { data: &bank.store[..bank.used], spans: &spans[..bank.count] },
+            mode,
+        }
+        const built = request.head(plan, self.body.len().into<u64>(), output)
+        proof.wipe()
+        early !built.valid => mark.Outcome.fail(token.pick(built.fault == code.Fault.short.raw(), mark.Fault.short.raw(), mark.Fault.wire.raw()))
+        mark.Outcome { written: built.written, fault: mark.Fault.none.raw(), valid: true }
+    }
+    pub fn open(self: Self, grant: mark.Credential) -> Stream {
+        const error = check(self)
+        early error != mark.Fault.none.raw() => Stream { sender: blank(), fault: error, valid: false }
+        const route = Route { target: self.target }
+        let peer = List.filled(narrow, zero)
+        const width = switch route.host(&var peer[..narrow]) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early width == 0 => Stream { sender: blank(), fault: mark.Fault.scope.raw(), valid: false }
+        let proof = self.sign(grant)
+        early !proof.valid() => Stream { sender: blank(), fault: proof.fault(), valid: false }
+        let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
+        const bank = switch attach(grant, self, &proof, &var spans) {
+            Option.some(built) => built
+            Option.none => scope.Bank.empty()
+        }
+        early bank.count == 0 => Stream { sender: blank(), fault: mark.Fault.limit.raw(), valid: false }
+        let verb: [u8; 4] = [0; 4]
+        const count = switch method(self.action, &var verb) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        const mode = token.pick(self.action == mark.Action.create.raw(), code.Body.fixed.raw(), code.Body.none.raw())
+        const plan = request.Plan {
+            method: &verb[..count],
+            target: proof.target(),
+            host: &peer[..width],
+            headers: code.Table { data: &bank.store[..bank.used], spans: &spans[..bank.count] },
+            mode,
+        }
+        const sender = request.Sender.open(plan, self.body.len().into<u64>())
+        proof.wipe()
+        early sender.stage() == code.Stage.failed.raw() => Stream { sender, fault: mark.Fault.wire.raw(), valid: false }
+        Stream { sender, fault: mark.Fault.none.raw(), valid: true }
+    }
+}

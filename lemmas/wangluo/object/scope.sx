@@ -1,0 +1,154 @@
+import enigma.{hash, tag}
+import wangluo.object.mark
+import wangluo.secure.alert
+import wangluo.wire.code
+import wenzi.hex
+
+pub const limit: usize = 16384
+pub const max: usize = 64
+const zero: u8 = 0
+const prefix: [u8; 4] = [65, 87, 83, 52]
+const tail: [u8; 12] = [97, 119, 115, 52, 95, 114, 101, 113, 117, 101, 115, 116]
+const scheme: [u8; 16] = [65, 87, 83, 52, 45, 72, 77, 65, 67, 45, 83, 72, 65, 50, 53, 54]
+
+pub struct Pack {
+    pub at: usize
+}
+
+pub struct Bank {
+    pub store: List<u8>
+    pub used: usize
+    pub count: usize
+}
+
+pub view Zone {
+    pub date: &[u8]
+    pub region: &[u8]
+    pub role: &[u8]
+}
+
+Zone : Copy {}
+
+pub view Note {
+    pub time: &[u8]
+    pub zone: &[u8]
+    pub hashed: &[u8]
+}
+
+Note : Copy {}
+
+pub view Permit {
+    pub grant: &[u8]
+    pub signed: &[u8]
+    pub seal: &[u8]
+}
+
+Permit : Copy {}
+
+Pack : Self {
+    pub fn put(self: &var Self, byte: u8, output: &var [u8]) -> bool {
+        early output.len() - self.at < 1 => false
+        output[self.at] = byte
+        self.at += 1
+        true
+    }
+    pub fn emit(self: &var Self, bytes: &[u8], output: &var [u8]) -> bool {
+        early output.len() - self.at < bytes.len() => false
+        alert.copy(bytes, &var output[self.at..self.at + bytes.len()])
+        self.at += bytes.len()
+        true
+    }
+    pub fn area(self: &var Self, zone: Zone, output: &var [u8]) -> bool {
+        early !self.emit(zone.date, output) || !self.put(mark.Byte.slash.raw(), output) => false
+        early !self.emit(zone.region, output) || !self.put(mark.Byte.slash.raw(), output) => false
+        early !self.emit(zone.role, output) || !self.put(mark.Byte.slash.raw(), output) => false
+        self.emit(&tail, output)
+    }
+    pub fn message(self: &var Self, note: Note, output: &var [u8]) -> bool {
+        early !self.emit(&scheme, output) || !self.put(mark.Byte.line.raw(), output) => false
+        early !self.emit(note.time, output) || !self.put(mark.Byte.line.raw(), output) => false
+        early !self.emit(note.zone, output) || !self.put(mark.Byte.line.raw(), output) => false
+        self.emit(note.hashed, output)
+    }
+    pub fn permit(self: &var Self, permit: Permit, output: &var [u8]) -> bool {
+        const label: [u8; 12] = [32, 67, 114, 101, 100, 101, 110, 116, 105, 97, 108, 61]
+        const mid: [u8; 16] = [44, 32, 83, 105, 103, 110, 101, 100, 72, 101, 97, 100, 101, 114, 115, 61]
+        const end: [u8; 12] = [44, 32, 83, 105, 103, 110, 97, 116, 117, 114, 101, 61]
+        early !self.emit(&scheme, output) || !self.emit(&label, output) => false
+        early !self.emit(permit.grant, output) || !self.emit(&mid, output) => false
+        early !self.emit(permit.signed, output) || !self.emit(&end, output) => false
+        self.emit(permit.seal, output)
+    }
+    pub fn combine(self: &var Self, path: &[u8], query: &[u8], output: &var [u8]) -> bool {
+        early !self.emit(path, output) => false
+        early query.len() == 0 => true
+        early !self.put(mark.Byte.question.raw(), output) => false
+        self.emit(query, output)
+    }
+    pub fn label(self: &var Self, access: &[u8], zone: &[u8], output: &var [u8]) -> bool {
+        early !self.emit(access, output) || !self.put(mark.Byte.slash.raw(), output) => false
+        self.emit(zone, output)
+    }
+}
+
+Bank : Self {
+    pub fn create() -> Bank {
+        Bank { store: List.filled(limit, zero), used: 0, count: 0 }
+    }
+    pub fn empty() -> Bank {
+        Bank { store: List.filled(0, zero), used: 0, count: 0 }
+    }
+    pub fn add(self: &var Self, name: &[u8], value: &[u8], spans: &var [code.Span]) -> bool {
+        early self.count >= max => false
+        const start = self.used
+        early limit - start < name.len() + value.len() => false
+        alert.copy(name, &var self.store[start..start + name.len()])
+        const end = start + name.len()
+        alert.copy(value, &var self.store[end..end + value.len()])
+        const stop = end + value.len()
+        spans[self.count] = code.Span { start, end, value: end, stop }
+        self.used = stop
+        self.count += 1
+        true
+    }
+    pub fn maybe(self: &var Self, name: &[u8], value: &[u8], spans: &var [code.Span]) -> bool {
+        early value.len() == 0 => true
+        self.add(name, value, spans)
+    }
+    pub fn copy(self: &var Self, table: code.Table, spans: &var [code.Span]) -> bool {
+        for index in 0..table.spans.len() {
+            const item = table.spans[index]
+            const name = &table.data[item.start..item.end]
+            const value = &table.data[item.value..item.stop]
+            early !self.add(name, value, spans) => false
+        }
+        true
+    }
+}
+
+pub fn valid(index: usize, table: code.Table) -> bool {
+    early index >= table.spans.len() => false
+    const span = table.spans[index]
+    early span.start > span.end || span.end > table.data.len() => false
+    span.value <= span.stop && span.stop <= table.data.len()
+}
+
+pub fn digest(body: &[u8], output: &var [u8]) -> Option<usize> {
+    const raw = hash.digest(body)
+    hex.encode(&raw, output)
+}
+
+pub fn derive(secret: &[u8], zone: Zone) -> [u8; 32] {
+    let seed = List.filled(prefix.len() + secret.len(), zero)
+    alert.copy(&prefix, &var seed[..prefix.len()])
+    alert.copy(secret, &var seed[prefix.len()..prefix.len() + secret.len()])
+    let first = tag.short(&seed[..prefix.len() + secret.len()], zone.date)
+    alert.wipe(&var seed[..prefix.len() + secret.len()])
+    let second = tag.short(&first, zone.region)
+    alert.wipe(&var first)
+    let third = tag.short(&second, zone.role)
+    alert.wipe(&var second)
+    const final = tag.short(&third, &tail)
+    alert.wipe(&var third)
+    final
+}

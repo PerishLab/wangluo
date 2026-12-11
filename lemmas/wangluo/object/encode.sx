@@ -1,0 +1,94 @@
+import enigma.hash
+import wangluo.object.mark
+import wangluo.wire.token
+
+enum Bound: u8 {
+    high = 90
+    cap = 122
+    nibble = 15
+    shift = 4
+    cut = 10
+    end = 102
+}
+
+struct Cursor {
+    at: usize
+}
+
+Cursor : Self {
+    fn plain(self: &var Self, byte: u8, output: &var [u8]) -> bool {
+        early output.len() - self.at < 1 => false
+        output[self.at] = byte
+        self.at += 1
+        true
+    }
+    fn escape(self: &var Self, byte: u8, output: &var [u8]) -> bool {
+        early output.len() - self.at < 3 => false
+        output[self.at] = mark.Byte.escape.raw()
+        output[self.at + 1] = upper(byte >> Bound.shift.raw())
+        output[self.at + 2] = upper(byte & Bound.nibble.raw())
+        self.at += 3
+        true
+    }
+    fn write(self: &var Self, byte: u8, keep: bool, output: &var [u8]) -> bool {
+        early keep => self.plain(byte, output)
+        self.escape(byte, output)
+    }
+}
+
+pub fn safe(byte: u8) -> bool {
+    early byte >= mark.Byte.upper.raw() && byte <= Bound.high.raw() => true
+    early byte >= mark.Byte.lower.raw() && byte <= Bound.cap.raw() => true
+    early byte >= mark.Byte.zero.raw() && byte <= mark.Byte.nine.raw() => true
+    early byte == mark.Byte.dash.raw() || byte == mark.Byte.under.raw() => true
+    byte == mark.Byte.dot.raw() || byte == mark.Byte.wave.raw()
+}
+
+fn upper(half: u8) -> u8 {
+    early half < Bound.cut.raw() => mark.Byte.zero.raw() + half
+    mark.Byte.upper.raw() + half - Bound.cut.raw()
+}
+
+pub fn text(input: &[u8], slash: bool, output: &var [u8]) -> Option<usize> {
+    let cursor = Cursor { at: 0 }
+    for index in 0..input.len() {
+        const byte = input[index]
+        const keep = safe(byte) || (slash && byte == mark.Byte.slash.raw())
+        early !cursor.write(byte, keep, output) => Option.none
+    }
+    Option.some(cursor.at)
+}
+
+fn root(output: &var [u8]) -> Option<usize> {
+    output[0] = mark.Byte.slash.raw()
+    Option.some(1)
+}
+
+pub fn path(input: &[u8], output: &var [u8]) -> Option<usize> {
+    early output.len() == 0 => Option.none
+    early input.len() == 0 => root(output)
+    early input[0] == mark.Byte.slash.raw() => text(input, true, output)
+    output[0] = mark.Byte.slash.raw()
+    const width = text(input, true, &var output[1..])?
+    Option.some(width + 1)
+}
+
+pub fn lower(bytes: &[u8]) -> bool {
+    early bytes.len() != hash.size * 2 => false
+    for index in 0..bytes.len() {
+        const byte = bytes[index]
+        const digit = byte >= mark.Byte.zero.raw() && byte <= mark.Byte.nine.raw()
+        const letter = byte >= mark.Byte.lower.raw() && byte <= Bound.end.raw()
+        early !digit && !letter => false
+    }
+    true
+}
+
+pub fn compare(left: &[u8], right: &[u8]) -> u8 {
+    const cap = token.clip(left.len(), right.len(), left.len().into<u64>())
+    for index in 0..cap {
+        early left[index] != right[index] => token.pick(left[index] < right[index], 1, 2)
+    }
+    early left.len() != right.len() => token.pick(left.len() < right.len(), 1, 2)
+    0
+}

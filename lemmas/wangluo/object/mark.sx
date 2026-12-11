@@ -1,0 +1,110 @@
+pub enum Style: u8 {
+    path = 0
+    host = 1
+}
+
+Style : Copy {}
+
+pub enum Action: u8 {
+    read = 0
+    head = 1
+    create = 2
+}
+
+Action : Copy {}
+
+pub enum Class: u8 {
+    good = 0
+    missing = 1
+    exists = 2
+    denied = 3
+    retry = 4
+    other = 5
+    fault = 6
+}
+
+Class : Copy {}
+
+pub enum Fault: u8 {
+    none = 0
+    time = 1
+    scope = 2
+    header = 3
+    query = 4
+    limit = 5
+    short = 6
+    state = 7
+    wire = 8
+}
+
+Fault : Copy {}
+
+pub enum Byte: u8 {
+    pad = 9
+    line = 10
+    space = 32
+    escape = 37
+    join = 38
+    star = 42
+    comma = 44
+    dash = 45
+    dot = 46
+    slash = 47
+    zero = 48
+    nine = 57
+    colon = 58
+    split = 59
+    equal = 61
+    question = 63
+    upper = 65
+    time = 84
+    tail = 90
+    under = 95
+    lower = 97
+    wave = 126
+}
+
+Byte : Copy {}
+
+pub struct Stamp {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub unit: u8
+}
+
+Stamp : Copy {}
+
+pub struct Outcome {
+    pub written: usize
+    pub fault: u8
+    pub valid: bool
+}
+
+Outcome : Copy {}
+
+Outcome : Self {
+    pub fn fail(fault: u8) -> Outcome {
+        Outcome { written: 0, fault, valid: false }
+    }
+}
+
+pub view Credential {
+    pub access: &[u8]
+    pub secret: &[u8]
+    pub token: &[u8]
+    pub region: &[u8]
+}
+
+Credential : Copy {}
+
+pub view Target {
+    pub endpoint: &[u8]
+    pub bucket: &[u8]
+    pub key: &[u8]
+    pub style: u8
+}
+
+Target : Copy {}

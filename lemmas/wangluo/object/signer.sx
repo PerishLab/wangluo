@@ -1,0 +1,236 @@
+import enigma.tag
+import wangluo.name.text
+import wangluo.object.{canonical, encode, mark, scope, stamp}
+import wangluo.secure.alert
+import wangluo.wire.{code, token}
+import wenzi.hex
+
+const day: usize = 8
+const digest: usize = 64
+const narrow: usize = 4096
+const zero: u8 = 0
+const empty: [u8; 32] = [0; 32]
+
+pub view Claim {
+    pub grant: mark.Credential
+    pub role: &[u8]
+    pub time: &[u8]
+}
+
+Claim : Copy {}
+
+pub view Input {
+    pub method: &[u8]
+    pub path: &[u8]
+    pub query: code.Table
+    pub host: &[u8]
+    pub headers: code.Table
+    pub body: &[u8]
+}
+
+Input : Copy {}
+
+struct Layout {
+    base: usize
+    message: usize
+    signed: usize
+    digest: usize
+    permit: usize
+    total: usize
+}
+
+Layout : Copy {}
+
+pub struct Proof {
+    data: List<u8>
+    layout: Layout
+    key: [u8; 32]
+    fault: u8
+    valid: bool
+}
+
+pub fn reject(fault: u8) -> Proof {
+    Proof {
+        data: List.filled(0, zero),
+        layout: Layout { base: 0, message: 0, signed: 0, digest: 0, permit: 0, total: 0 },
+        key: empty,
+        fault,
+        valid: false,
+    }
+}
+
+pub fn derive(secret: &[u8], date: &[u8], region: &[u8], role: &[u8]) -> [u8; 32] {
+    scope.derive(secret, scope.Zone { date, region, role })
+}
+
+fn plain(bytes: &[u8]) -> bool {
+    early bytes.len() == 0 || !token.clean(bytes) => false
+    for index in 0..bytes.len() {
+        early bytes[index] == mark.Byte.slash.raw() => false
+    }
+    true
+}
+
+fn reserved(name: &[u8]) -> bool {
+    const host: [u8; 4] = [104, 111, 115, 116]
+    const hash: [u8; 20] = [120, 45, 97, 109, 122, 45, 99, 111, 110, 116, 101, 110, 116, 45, 115, 104, 97, 50, 53, 54]
+    const date: [u8; 10] = [120, 45, 97, 109, 122, 45, 100, 97, 116, 101]
+    const session: [u8; 20] = [120, 45, 97, 109, 122, 45, 115, 101, 99, 117, 114, 105, 116, 121, 45, 116, 111, 107, 101, 110]
+    const permit: [u8; 13] = [97, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110]
+    early text.equal(name, &host) || text.equal(name, &hash) => true
+    early text.equal(name, &date) || text.equal(name, &session) => true
+    text.equal(name, &permit)
+}
+
+Claim : Self {
+    fn verify(self: Self, input: Input) -> u8 {
+        early !plain(self.grant.access) || self.grant.secret.len() == 0 => mark.Fault.scope.raw()
+        early !token.clean(self.grant.secret) || !token.clean(self.grant.token) => mark.Fault.scope.raw()
+        early !plain(self.grant.region) || !plain(self.role) => mark.Fault.scope.raw()
+        early !stamp.valid(self.time) => mark.Fault.time.raw()
+        early !token.word(input.method) || !token.host(input.host, false) => mark.Fault.scope.raw()
+        const extra = 3 + token.one(self.grant.token.len() > 0)
+        early input.headers.spans.len() + extra > scope.max => mark.Fault.limit.raw()
+        for index in 0..input.headers.spans.len() {
+            const span = input.headers.spans[index]
+            early span.start > span.end || span.end > input.headers.data.len() => mark.Fault.header.raw()
+            early span.value > span.stop || span.stop > input.headers.data.len() => mark.Fault.header.raw()
+            const name = &input.headers.data[span.start..span.end]
+            const value = &input.headers.data[span.value..span.stop]
+            early !token.word(name) || !token.clean(value) || reserved(name) => mark.Fault.header.raw()
+        }
+        mark.Fault.none.raw()
+    }
+    fn collect(self: Self, input: Input, hashed: &[u8], spans: &var [code.Span]) -> Option<scope.Bank> {
+        const host: [u8; 4] = [104, 111, 115, 116]
+        const hash: [u8; 20] = [120, 45, 97, 109, 122, 45, 99, 111, 110, 116, 101, 110, 116, 45, 115, 104, 97, 50, 53, 54]
+        const date: [u8; 10] = [120, 45, 97, 109, 122, 45, 100, 97, 116, 101]
+        const session: [u8; 20] = [120, 45, 97, 109, 122, 45, 115, 101, 99, 117, 114, 105, 116, 121, 45, 116, 111, 107, 101, 110]
+        let bank = scope.Bank.create()
+        early !bank.add(&host, input.host, spans) => Option.none
+        early !bank.add(&hash, hashed, spans) => Option.none
+        early !bank.add(&date, self.time, spans) => Option.none
+        early !bank.maybe(&session, self.grant.token, spans) => Option.none
+        early !bank.copy(input.headers, spans) => Option.none
+        Option.some(bank)
+    }
+}
+
+pub fn sign(claim: Claim, input: Input) -> Proof {
+    const error = claim.verify(input)
+    early error != mark.Fault.none.raw() => reject(error)
+    let hashed: [u8; 64] = [0; 64]
+    const width = switch scope.digest(input.body, &var hashed) {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early width != digest => reject(mark.Fault.short.raw())
+    let resource = List.filled(narrow, zero)
+    const path = switch encode.path(input.path, &var resource[..narrow]) {
+        Option.some(found) => found
+        Option.none => narrow + 1
+    }
+    early path > narrow => reject(mark.Fault.limit.raw())
+    let query = List.filled(narrow, zero)
+    const items = canonical.Set { table: input.query }.query(&var query[..narrow])
+    early !items.valid => reject(items.fault)
+    let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
+    const bank = switch claim.collect(input, &hashed, &var spans) {
+        Option.some(built) => built
+        Option.none => scope.Bank.empty()
+    }
+    early bank.count == 0 => reject(mark.Fault.limit.raw())
+    let lines = List.filled(scope.limit, zero)
+    let names = List.filled(narrow, zero)
+    const table = code.Table { data: &bank.store[..bank.used], spans: &spans[..bank.count] }
+    const head = canonical.Set { table }.headers(&var lines[..scope.limit], &var names[..narrow])
+    early !head.valid => reject(head.fault)
+    let out = List.filled(scope.limit, zero)
+    const parts = canonical.Parts {
+        method: input.method,
+        resource: &resource[..path],
+        query: &query[..items.written],
+        headers: &lines[..head.canonical],
+        signed: &names[..head.signed],
+        digest: &hashed,
+    }
+    const base = canonical.build(parts, &var out[..scope.limit])
+    early !base.valid => reject(base.fault)
+    let zone: [u8; 256] = [0; 256]
+    let area = scope.Pack { at: 0 }
+    const field = scope.Zone { date: &claim.time[..day], region: claim.grant.region, role: claim.role }
+    early !area.area(field, &var zone) => reject(mark.Fault.limit.raw())
+    let summary: [u8; 64] = [0; 64]
+    const check = switch scope.digest(&out[..base.written], &var summary) {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early check != digest => reject(mark.Fault.short.raw())
+    let pack = scope.Pack { at: base.written }
+    const note = scope.Note { time: claim.time, zone: &zone[..area.at], hashed: &summary }
+    early !pack.message(note, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+    const stop = pack.at
+    const key = scope.derive(claim.grant.secret, field)
+    const sum = tag.short(&key, &out[base.written..stop])
+    let seal: [u8; 64] = [0; 64]
+    const count = switch hex.encode(&sum, &var seal) {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early count != digest => reject(mark.Fault.short.raw())
+    early !pack.emit(&names[..head.signed], &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+    const middle = pack.at
+    early !pack.emit(&hashed, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+    const bound = pack.at
+    let badge: [u8; 384] = [0; 384]
+    let maker = scope.Pack { at: 0 }
+    early !maker.label(claim.grant.access, &zone[..area.at], &var badge) => reject(mark.Fault.limit.raw())
+    const permit = scope.Permit { grant: &badge[..maker.at], signed: &names[..head.signed], seal: &seal }
+    early !pack.permit(permit, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+    const finish = pack.at
+    early !pack.combine(&resource[..path], &query[..items.written], &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+    Proof {
+        data: out,
+        layout: Layout { base: base.written, message: stop, signed: middle, digest: bound, permit: finish, total: pack.at },
+        key,
+        fault: mark.Fault.none.raw(),
+        valid: true,
+    }
+}
+
+Proof : Self {
+    pub fn valid(self: &Self) -> bool {
+        self.valid
+    }
+    pub fn fault(self: &Self) -> u8 {
+        self.fault
+    }
+    pub fn key(self: &Self) -> [u8; 32] {
+        self.key
+    }
+    pub fn canonical(self: &Self) -> &[u8] {
+        &self.data[..self.layout.base]
+    }
+    pub fn message(self: &Self) -> &[u8] {
+        &self.data[self.layout.base..self.layout.message]
+    }
+    pub fn headers(self: &Self) -> &[u8] {
+        &self.data[self.layout.message..self.layout.signed]
+    }
+    pub fn digest(self: &Self) -> &[u8] {
+        &self.data[self.layout.signed..self.layout.digest]
+    }
+    pub fn permit(self: &Self) -> &[u8] {
+        &self.data[self.layout.digest..self.layout.permit]
+    }
+    pub fn signature(self: &Self) -> &[u8] {
+        early !self.valid || self.layout.permit < digest => &self.data[..0]
+        &self.data[self.layout.permit - digest..self.layout.permit]
+    }
+    pub fn target(self: &Self) -> &[u8] {
+        &self.data[self.layout.permit..self.layout.total]
+    }
+    pub fn wipe(self: &var Self) {
+        alert.wipe(&var self.key)
+    }
+}
