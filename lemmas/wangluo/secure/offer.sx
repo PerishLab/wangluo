@@ -1,0 +1,307 @@
+import enigma.curve.exchange
+import wangluo.name.text
+import wangluo.secure.alert
+
+const blank: [u8; 32] = [0; 32]
+const empty: [u8; 256] = [0; 256]
+const limit: usize = 256
+
+pub enum Flag: u8 {
+    retry = 1
+    share = 2
+    token = 4
+    resume = 8
+}
+
+Flag : Copy {}
+
+pub view Input {
+    pub host: &[u8]
+    pub protocol: &[u8]
+    pub nonce: &[u8]
+    pub secret: &[u8]
+    pub session: &[u8]
+    pub token: &[u8]
+}
+
+Input : Copy {}
+
+pub struct Reply {
+    pub suite: u16
+    pub share: [u8; 32]
+    pub token: [u8; 256]
+    pub count: usize
+    pub flags: u8
+    pub alert: u8
+}
+
+Reply : Copy {}
+
+struct Writer {
+    at: usize
+}
+
+struct Cursor {
+    at: usize
+    end: usize
+    seen: u8
+    retry: bool
+}
+
+pub fn domain(host: &[u8]) -> bool {
+    early host.len() == 0 || host.len() > 255 => false
+    const source = text.Source { bytes: host }
+    switch source.host() {
+        Option.some(found) => found.four.octets[0] == 0 && false
+        Option.none => true
+    }
+}
+
+pub fn valid(list: &[u8]) -> bool {
+    early list.len() == 0 => true
+    let at: usize = 0
+    for step in 0..list.len() {
+        early at >= list.len() => true
+        const width = list[at].into<usize>()
+        early width == 0 || at + 1 + width > list.len() => false
+        at += 1 + width
+    }
+    at == list.len()
+}
+
+pub fn contains(list: &[u8], item: &[u8]) -> bool {
+    early item.len() == 0 => false
+    let at: usize = 0
+    for step in 0..list.len() {
+        early at >= list.len() => false
+        const width = list[at].into<usize>()
+        early width == 0 || at + 1 + width > list.len() => false
+        const start = at + 1
+        early alert.same(&list[start..start + width], item) => true
+        at = start + width
+    }
+    false
+}
+
+fn reject(code: u8) -> Reply {
+    Reply {
+        suite: 0,
+        share: blank,
+        token: empty,
+        count: 0,
+        flags: 0,
+        alert: code,
+    }
+}
+
+Writer : Self {
+    fn byte(self: &var Self, value: u8, output: &var [u8]) -> bool {
+        early self.at + 1 > output.len() => false
+        output[self.at] = value
+        self.at += 1
+        true
+    }
+    fn pair(self: &var Self, value: u16, output: &var [u8]) -> bool {
+        early self.at + 2 > output.len() => false
+        alert.store(value, output, self.at)
+        self.at += 2
+        true
+    }
+    fn bytes(self: &var Self, data: &[u8], output: &var [u8]) -> bool {
+        early self.at + data.len() > output.len() => false
+        alert.copy(data, &var output[self.at..self.at + data.len()])
+        self.at += data.len()
+        true
+    }
+    fn name(self: &var Self, host: &[u8], output: &var [u8]) -> bool {
+        early !domain(host) => true
+        const size = host.len()
+        early !self.pair(alert.Field.name.raw(), output) => false
+        early !self.pair((size + 5).as<u16>(), output) => false
+        early !self.pair((size + 3).as<u16>(), output) => false
+        early !self.byte(0, output) => false
+        early !self.pair(size.as<u16>(), output) => false
+        self.bytes(host, output)
+    }
+    fn fixed(self: &var Self, output: &var [u8]) -> bool {
+        const groups: [u8; 8] = [0, 10, 0, 4, 0, 2, 0, 29]
+        const schemes: [u8; 18] = [0, 13, 0, 14, 0, 12, 4, 3, 8, 4, 8, 6, 8, 7, 8, 9, 8, 11]
+        const versions: [u8; 7] = [0, 43, 0, 3, 2, 3, 4]
+        const modes: [u8; 6] = [0, 45, 0, 2, 1, 1]
+        early !self.bytes(&groups, output) => false
+        early !self.bytes(&schemes, output) => false
+        early !self.bytes(&versions, output) => false
+        self.bytes(&modes, output)
+    }
+    fn protocol(self: &var Self, list: &[u8], output: &var [u8]) -> bool {
+        early list.len() == 0 => true
+        early !self.pair(alert.Field.protocol.raw(), output) => false
+        early !self.pair((list.len() + 2).as<u16>(), output) => false
+        early !self.pair(list.len().as<u16>(), output) => false
+        self.bytes(list, output)
+    }
+    fn token(self: &var Self, data: &[u8], output: &var [u8]) -> bool {
+        early data.len() == 0 => true
+        early !self.pair(alert.Field.token.raw(), output) => false
+        early !self.pair((data.len() + 2).as<u16>(), output) => false
+        early !self.pair(data.len().as<u16>(), output) => false
+        self.bytes(data, output)
+    }
+    fn share(self: &var Self, secret: &[u8], send: bool, output: &var [u8]) -> bool {
+        early !self.pair(alert.Field.share.raw(), output) => false
+        early !send => self.pair(2, output) && self.pair(0, output)
+        let raw: [u8; 32] = blank
+        alert.copy(secret, &var raw)
+        let point: [u8; 32] = blank
+        exchange.public(&raw, &var point)
+        alert.wipe(&var raw)
+        early !self.pair(38, output) => false
+        early !self.pair(36, output) => false
+        early !self.pair(alert.Group.curve.raw(), output) => false
+        early !self.pair(32, output) => false
+        self.bytes(&point, output)
+    }
+}
+
+pub fn build(input: Input, send: bool, output: &var [u8]) -> usize {
+    early input.nonce.len() != 32 || input.session.len() > 32 => 0
+    early send && input.secret.len() != 32 => 0
+    early input.token.len() > limit || !valid(input.protocol) => 0
+    let writer = Writer { at: 4 }
+    early output.len() < 64 => 0
+    early !writer.pair(alert.Version.prior.raw(), output) => 0
+    early !writer.bytes(input.nonce, output) => 0
+    early !writer.byte(input.session.len().as<u8>(), output) => 0
+    early !writer.bytes(input.session, output) => 0
+    const suites: [u8; 6] = [0, 4, 0x13, 0x01, 0x13, 0x03]
+    const compress: [u8; 2] = [1, 0]
+    early !writer.bytes(&suites, output) => 0
+    early !writer.bytes(&compress, output) => 0
+    const mark = writer.at
+    early !writer.pair(0, output) => 0
+    const start = writer.at
+    early !writer.name(input.host, output) => 0
+    early !writer.fixed(output) => 0
+    early !writer.protocol(input.protocol, output) => 0
+    early !writer.token(input.token, output) => 0
+    early !writer.share(input.secret, send, output) => 0
+    const span = writer.at - start
+    alert.store(span.as<u16>(), output, mark)
+    output[0] = alert.Form.client.raw()
+    alert.write(writer.at - 4, output, 1)
+    writer.at
+}
+
+fn version(data: &[u8]) -> u8 {
+    early data.len() != 2 || alert.load(data, 0) != alert.Version.modern.raw() => alert.Code.version.raw()
+    alert.Code.none.raw()
+}
+
+fn bit(tag: u16) -> u8 {
+    early tag == alert.Field.versions.raw() => 1
+    early tag == alert.Field.share.raw() => 2
+    early tag == alert.Field.token.raw() => 4
+    early tag == alert.Field.shared.raw() => 8
+    0
+}
+
+Reply : Self {
+    fn group(self: &var Self, data: &[u8]) -> u8 {
+        early data.len() != 2 => alert.Code.decode.raw()
+        early alert.load(data, 0) != alert.Group.curve.raw() => alert.Code.fault.raw()
+        self.flags = self.flags | Flag.share.raw()
+        alert.Code.none.raw()
+    }
+    fn share(self: &var Self, data: &[u8], retry: bool) -> u8 {
+        early retry => self.group(data)
+        early data.len() != 36 => alert.Code.decode.raw()
+        early alert.load(data, 0) != alert.Group.curve.raw() => alert.Code.fault.raw()
+        early alert.load(data, 2) != 32 => alert.Code.decode.raw()
+        alert.copy(&data[4..36], &var self.share)
+        self.flags = self.flags | Flag.share.raw()
+        alert.Code.none.raw()
+    }
+    fn token(self: &var Self, data: &[u8], retry: bool) -> u8 {
+        early !retry => alert.Code.refused.raw()
+        early data.len() < 3 => alert.Code.decode.raw()
+        const size = alert.load(data, 0).into<usize>()
+        early size == 0 || size > limit || size + 2 != data.len() => alert.Code.decode.raw()
+        alert.copy(&data[2..2 + size], &var self.token[..size])
+        self.count = size
+        self.flags = self.flags | Flag.token.raw()
+        alert.Code.none.raw()
+    }
+    fn resume(self: &var Self, data: &[u8], retry: bool) -> u8 {
+        early retry => alert.Code.refused.raw()
+        early data.len() != 2 => alert.Code.decode.raw()
+        early alert.load(data, 0) != 0 => alert.Code.fault.raw()
+        self.flags = self.flags | Flag.resume.raw()
+        alert.Code.none.raw()
+    }
+    fn field(self: &var Self, tag: u16, data: &[u8], retry: bool) -> u8 {
+        early tag == alert.Field.versions.raw() => version(data)
+        early tag == alert.Field.share.raw() => self.share(data, retry)
+        early tag == alert.Field.token.raw() => self.token(data, retry)
+        early tag == alert.Field.shared.raw() => self.resume(data, retry)
+        alert.Code.refused.raw()
+    }
+    fn scan(self: &var Self, body: &[u8], cursor: &var Cursor) -> u8 {
+        for step in 0..16 {
+            early cursor.at == cursor.end => alert.Code.none.raw()
+            early cursor.at + 4 > cursor.end => alert.Code.decode.raw()
+            const tag = alert.load(body, cursor.at)
+            const size = alert.load(body, cursor.at + 2).into<usize>()
+            const start = cursor.at + 4
+            early start + size > cursor.end => alert.Code.decode.raw()
+            const mark = bit(tag)
+            early mark == 0 => alert.Code.refused.raw()
+            early (cursor.seen & mark) != 0 => alert.Code.fault.raw()
+            cursor.seen = cursor.seen | mark
+            const code = self.field(tag, &body[start..start + size], cursor.retry)
+            early code != alert.Code.none.raw() => code
+            cursor.at = start + size
+        }
+        early cursor.at != cursor.end => alert.Code.decode.raw()
+        alert.Code.none.raw()
+    }
+}
+
+pub fn parse(body: &[u8], session: &[u8], sent: bool) -> Reply {
+    early body.len() < 38 => reject(alert.Code.decode.raw())
+    early alert.load(body, 0) != alert.Version.prior.raw() => reject(alert.Code.version.raw())
+    const nonce = &body[2..34]
+    const again = alert.retry(nonce)
+    early !again && alert.guard(nonce) => reject(alert.Code.fault.raw())
+    const width = body[34].into<usize>()
+    early width > 32 || 35 + width + 3 > body.len() => reject(alert.Code.decode.raw())
+    early !alert.same(&body[35..35 + width], session) => reject(alert.Code.fault.raw())
+    const spot = 35 + width
+    const suite = alert.load(body, spot)
+    early !alert.supported(suite) => reject(alert.Code.hand.raw())
+    early body[spot + 2] != 0 => reject(alert.Code.fault.raw())
+    const mark = spot + 3
+    early mark == body.len() => reject(alert.Code.version.raw())
+    early mark + 2 > body.len() => reject(alert.Code.decode.raw())
+    const size = alert.load(body, mark).into<usize>()
+    early mark + 2 + size != body.len() => reject(alert.Code.decode.raw())
+    let reply = Reply {
+        suite,
+        share: blank,
+        token: empty,
+        count: 0,
+        flags: 0,
+        alert: alert.Code.none.raw(),
+    }
+    let cursor = Cursor { at: mark + 2, end: body.len(), seen: 0, retry: again }
+    const code = reply.scan(body, &var cursor)
+    early code != alert.Code.none.raw() => reject(code)
+    early (cursor.seen & 1) == 0 => reject(alert.Code.version.raw())
+    early !again && !sent => reject(alert.Code.fault.raw())
+    early !again && (reply.flags & Flag.share.raw()) == 0 => reject(alert.Code.missing.raw())
+    early again && sent && (reply.flags & Flag.share.raw()) != 0 => reject(alert.Code.fault.raw())
+    early again && sent && (reply.flags & Flag.token.raw()) == 0 => reject(alert.Code.fault.raw())
+    early again && !sent && (reply.flags & Flag.share.raw()) == 0 => reject(alert.Code.fault.raw())
+    early !again => reply
+    reply.flags = reply.flags | Flag.retry.raw()
+    reply
+}

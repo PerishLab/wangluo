@@ -1,0 +1,313 @@
+import wangluo.secure.{alert, cipher, engine, offer, record, schedule, state}
+import wangluo.trust.{chain, frame}
+
+const limit: usize = 32768
+const cap: usize = 16640
+const zero: u8 = 0
+const none: [u8; 0] = []
+const empty: [frame.Span; 0] = []
+
+pub struct Report {
+    pub consumed: usize
+    pub produced: usize
+    pub plain: usize
+    pub alert: u8
+    pub stage: u8
+    pub event: u8
+}
+
+Report : Copy {}
+
+pub struct Counts {
+    pub read: u64
+    pub write: u64
+}
+
+Counts : Copy {}
+
+struct Queue {
+    hand: List<u8>
+    used: usize
+    live: u8
+}
+
+pub struct Client {
+    engine: engine.Engine
+    reader: cipher.Key
+    writer: cipher.Key
+    queue: Queue
+}
+
+fn reply(consumed: usize, produced: usize, plain: usize, stage: u8) -> Report {
+    Report { consumed, produced, plain, alert: alert.Code.none.raw(), stage, event: 0 }
+}
+
+fn mark(report: Report, total: usize) -> Report {
+    let next = report
+    early next.stage == alert.Stage.failed.raw() => next
+    next.consumed = total
+    next
+}
+
+fn shut(closing: bool, left: &var cipher.Key, right: &var cipher.Key, core: &var engine.Engine) {
+    left.wipe()
+    right.wipe()
+    early closing => core.close()
+}
+
+fn halt(code: u8, left: &var cipher.Key, right: &var cipher.Key, core: &var engine.Engine) {
+    left.wipe()
+    right.wipe()
+    const drop = core.fail(code)
+    early drop.written != 0
+}
+
+fn launch(input: offer.Input, share: bool, output: &var [u8], core: &var engine.Engine) -> state.Step {
+    core.begin(input, share, output)
+}
+
+fn advance(raw: &[u8], policy: state.Policy, output: &var [u8], core: &var engine.Engine) -> state.Step {
+    core.feed(raw, policy, output)
+}
+
+fn turn(ask: bool, output: &var [u8], core: &var engine.Engine) -> state.Step {
+    core.rotate(ask, output)
+}
+
+fn status(core: &engine.Engine) -> state.Status {
+    core.status()
+}
+
+fn secrets(core: &engine.Engine) -> schedule.Secrets {
+    core.secrets()
+}
+
+Client : Self {
+    fn make(core: engine.Engine) -> Client {
+        Client { engine: core, reader: cipher.Key.idle(0), writer: cipher.Key.idle(0), queue: Queue { hand: List.filled(limit, zero), used: 0, live: 0 } }
+    }
+    pub fn start() -> Client {
+        Client.make(engine.Engine.create())
+    }
+    pub fn resume(grant: state.Grant) -> Client {
+        Client.make(engine.Engine.resume(grant))
+    }
+    fn drop(self: &var Self, closing: bool, code: u8) {
+        self.queue.live = 1
+        alert.wipe(&var self.queue.hand[..self.queue.used])
+        self.queue.used = 0
+        early closing => shut(true, &var self.reader, &var self.writer, &var self.engine)
+        halt(code, &var self.reader, &var self.writer, &var self.engine)
+    }
+    pub fn wipe(self: &var Self) {
+        self.drop(true, alert.Code.none.raw())
+    }
+    fn abort(self: &var Self, code: u8, send: &var [u8]) -> Report {
+        const notice = record.Notice { level: alert.Grade.hard.raw(), code }
+        const produced = record.notify(&var self.writer, notice, self.queue.live == 0, send)
+        self.drop(false, code)
+        Report { consumed: 0, produced, plain: 0, alert: code, stage: alert.Stage.failed.raw(), event: 0 }
+    }
+    fn finish(self: &var Self, code: u8, consumed: usize) -> Report {
+        self.drop(true, alert.Code.close.raw())
+        Report { consumed, produced: 0, plain: 0, alert: code, stage: alert.Stage.closed.raw(), event: 0 }
+    }
+    fn stopped(self: &Self) -> bool {
+        const stage = status(&self.engine).stage
+        stage == alert.Stage.failed.raw() || stage == alert.Stage.closed.raw()
+    }
+    pub fn begin(self: &var Self, input: offer.Input, share: bool, send: &var [u8]) -> Report {
+        early self.stopped() => reply(0, 0, 0, status(&self.engine).stage)
+        let buffer: [u8; 1024] = [0; 1024]
+        const step = launch(input, share, &var buffer, &var self.engine)
+        early step.alert != alert.Code.none.raw() => self.abort(step.alert, send)
+        const produced = record.plain(alert.Kind.hand.raw(), alert.Version.floor.raw(), &buffer[..step.written], send)
+        early produced == 0 => self.abort(alert.Code.inner.raw(), send)
+        reply(0, produced, 0, step.stage)
+    }
+    fn emit(data: &[u8], send: &var [u8]) -> Option<usize> {
+        const size = record.plain(alert.Kind.hand.raw(), alert.Version.prior.raw(), data, send)
+        early size == 0 => Option.none
+        Option.some(size)
+    }
+    fn roll(self: &var Self, data: &[u8], send: &var [u8]) -> Option<usize> {
+        const suite = status(&self.engine).suite
+        const secrets = secrets(&self.engine)
+        const sealed = record.protect(alert.Kind.hand.raw(), data, send, &var self.writer)
+        early !sealed.valid => Option.none
+        early !record.bind(suite, &secrets.server, &var self.reader) => Option.none
+        early !record.bind(suite, &secrets.client, &var self.writer) => Option.none
+        Option.some(sealed.length)
+    }
+    fn swap(self: &var Self, event: u8, data: &[u8], send: &var [u8]) -> Option<usize> {
+        early (event & (state.Event.ready.raw() | state.Event.write.raw())) != 0 => self.roll(data, send)
+        const suite = status(&self.engine).suite
+        const secrets = secrets(&self.engine)
+        early !record.bind(suite, &secrets.server, &var self.reader) => Option.none
+        early (event & state.Event.hand.raw()) != 0 && !record.bind(suite, &secrets.client, &var self.writer) => Option.none
+        self.queue.live = 1
+        Option.some(0)
+    }
+    fn apply(self: &var Self, step: state.Step, data: &[u8], send: &var [u8]) -> Option<usize> {
+        const event = step.event
+        early (event & state.Event.retry.raw()) != 0 => Client.emit(data, send)
+        const mask = state.Event.hand.raw() | state.Event.ready.raw() | state.Event.read.raw()
+        early (event & mask) != 0 => self.swap(event, data, send)
+        Option.some(0)
+    }
+    fn push(self: &var Self, body: &[u8]) -> bool {
+        early self.queue.used + body.len() > limit => false
+        alert.copy(body, &var self.queue.hand[self.queue.used..self.queue.used + body.len()])
+        self.queue.used += body.len()
+        true
+    }
+    fn pop(self: &var Self, copy: &var [u8]) -> usize {
+        early self.queue.used < 4 => 0
+        const total = 4 + alert.triple(&self.queue.hand, 1)
+        early total > limit => limit + 1
+        early total > self.queue.used => 0
+        alert.copy(&self.queue.hand[..total], &var copy[..total])
+        record.shift(&var self.queue.hand[..self.queue.used], total)
+        self.queue.used -= total
+        total
+    }
+    fn commit(self: &var Self, step: state.Step, data: &[u8], send: &var [u8]) -> usize {
+        const fence = (step.event & (state.Event.hand.raw() | state.Event.ready.raw() | state.Event.read.raw())) != 0
+        early fence && self.queue.used != 0 => cap + 2
+        switch self.apply(step, data, send) {
+            Option.some(size) => size
+            Option.none => cap + 1
+        }
+    }
+    fn drain(self: &var Self, policy: state.Policy, send: &var [u8]) -> Report {
+        let produced: usize = 0
+        let events: u8 = 0
+        let buffer: [u8; 1024] = [0; 1024]
+        let copy = List.filled(limit, zero)
+        for slot in 0..8 {
+            const total = self.pop(&var copy[..limit])
+            early total == 0 => break
+            early total > limit => self.abort(alert.Code.decode.raw(), send)
+            const step = advance(&copy[..total], policy, &var buffer, &var self.engine)
+            early step.alert != alert.Code.none.raw() => self.abort(step.alert, send)
+            const added = self.commit(step, &buffer[..step.written], &var send[produced..])
+            early added == cap + 2 => self.abort(alert.Code.wrong.raw(), send)
+            early added > cap => self.abort(alert.Code.inner.raw(), send)
+            produced += added
+            events = events | step.event
+        }
+        Report { consumed: 0, produced, plain: 0, alert: alert.Code.none.raw(), stage: status(&self.engine).stage, event: events }
+    }
+    fn post(self: &var Self, body: &[u8], send: &var [u8]) -> Report {
+        early !self.push(body) => self.abort(alert.Code.decode.raw(), send)
+        const roots = chain.Bundle { data: &none, spans: &empty }
+        self.drain(state.Policy { host: &none, protocol: &none, roots, now: 0 }, send)
+    }
+    fn notice(self: &var Self, body: &[u8], consumed: usize, send: &var [u8]) -> Report {
+        early body.len() != 2 || self.queue.used != 0 => self.abort(alert.Code.decode.raw(), send)
+        const code = body[1]
+        early code == alert.Code.close.raw() => self.finish(code, consumed)
+        self.drop(false, code)
+        Report { consumed, produced: 0, plain: 0, alert: code, stage: alert.Stage.failed.raw(), event: 0 }
+    }
+    fn change(self: &var Self, body: &[u8], total: usize, send: &var [u8]) -> Report {
+        const stage = status(&self.engine).stage
+        const allow = stage != alert.Stage.idle.raw() && stage != alert.Stage.ready.raw()
+        early !allow || body.len() != 1 || body[0] != 1 => self.abort(alert.Code.wrong.raw(), send)
+        reply(total, 0, 0, stage)
+    }
+    fn sealed(self: &var Self, wire: &[u8], policy: state.Policy, send: &var [u8]) -> Report {
+        early !record.ready(&self.reader) => self.abort(alert.Code.wrong.raw(), send)
+        const frame = record.scan(wire)
+        let plain: [u8; 16640] = [0; 16640]
+        const outcome = record.unpack(record.Wire { bytes: wire }, frame.length, &var plain, &var self.reader)
+        early !outcome.valid => self.abort(outcome.alert, send)
+        const total = record.size + frame.length
+        const slice = &plain[..outcome.length]
+        early outcome.kind == alert.Kind.alert.raw() => self.notice(slice, total, send)
+        early outcome.kind != alert.Kind.hand.raw() => self.abort(alert.Code.wrong.raw(), send)
+        early !self.push(slice) => self.abort(alert.Code.decode.raw(), send)
+        mark(self.drain(policy, send), total)
+    }
+    pub fn receive(self: &var Self, wire: &[u8], policy: state.Policy, send: &var [u8]) -> Report {
+        early self.stopped() => reply(0, 0, 0, status(&self.engine).stage)
+        const frame = record.scan(wire)
+        early frame.status == record.State.more.raw() => reply(0, 0, 0, status(&self.engine).stage)
+        early frame.status == record.State.error.raw() => self.abort(frame.alert, send)
+        const total = record.size + frame.length
+        const body = &wire[record.size..total]
+        early frame.kind == alert.Kind.data.raw() => self.sealed(wire, policy, send)
+        early frame.kind == alert.Kind.change.raw() => self.change(body, total, send)
+        early record.ready(&self.reader) => self.abort(alert.Code.wrong.raw(), send)
+        early frame.kind == alert.Kind.alert.raw() => self.notice(body, total, send)
+        early frame.kind != alert.Kind.hand.raw() => self.abort(alert.Code.wrong.raw(), send)
+        early !self.push(body) => self.abort(alert.Code.decode.raw(), send)
+        mark(self.drain(policy, send), total)
+    }
+    pub fn read(self: &var Self, wire: &[u8], plain: &var [u8], send: &var [u8]) -> Report {
+        early self.stopped() => reply(0, 0, 0, status(&self.engine).stage)
+        early status(&self.engine).stage != alert.Stage.ready.raw() => self.abort(alert.Code.wrong.raw(), send)
+        const frame = record.scan(wire)
+        early frame.status == record.State.more.raw() => reply(0, 0, 0, alert.Stage.ready.raw())
+        early frame.status == record.State.error.raw() => self.abort(frame.alert, send)
+        early frame.kind != alert.Kind.data.raw() => self.abort(alert.Code.wrong.raw(), send)
+        let buffer: [u8; 16640] = [0; 16640]
+        const outcome = record.unpack(record.Wire { bytes: wire }, frame.length, &var buffer, &var self.reader)
+        early !outcome.valid => self.abort(outcome.alert, send)
+        const total = record.size + frame.length
+        early outcome.kind == alert.Kind.hand.raw() => mark(self.post(&buffer[..outcome.length], send), total)
+        early outcome.kind == alert.Kind.alert.raw() => self.notice(&buffer[..outcome.length], total, send)
+        early outcome.kind != alert.Kind.data.raw() || self.queue.used != 0 => self.abort(alert.Code.wrong.raw(), send)
+        early plain.len() < outcome.length => self.abort(alert.Code.large.raw(), send)
+        alert.copy(&buffer[..outcome.length], &var plain[..outcome.length])
+        alert.wipe(&var buffer[..outcome.length])
+        reply(total, 0, outcome.length, alert.Stage.ready.raw())
+    }
+    pub fn write(self: &var Self, plain: &[u8], output: &var [u8]) -> Report {
+        early self.stopped() => reply(0, 0, 0, status(&self.engine).stage)
+        early status(&self.engine).stage != alert.Stage.ready.raw() || !record.ready(&self.writer) => self.abort(alert.Code.wrong.raw(), output)
+        const sealed = record.protect(alert.Kind.data.raw(), plain, output, &var self.writer)
+        early !sealed.valid => self.abort(sealed.alert, output)
+        reply(plain.len(), sealed.length, 0, alert.Stage.ready.raw())
+    }
+    pub fn rotate(self: &var Self, ask: bool, output: &var [u8]) -> Report {
+        early self.stopped() => reply(0, 0, 0, status(&self.engine).stage)
+        let raw: [u8; 16] = [0; 16]
+        const step = turn(ask, &var raw, &var self.engine)
+        early step.alert != alert.Code.none.raw() => self.abort(step.alert, output)
+        const sealed = record.protect(alert.Kind.hand.raw(), &raw[..step.written], output, &var self.writer)
+        early !sealed.valid => self.abort(sealed.alert, output)
+        const suite = status(&self.engine).suite
+        const secrets = secrets(&self.engine)
+        early !record.bind(suite, &secrets.client, &var self.writer) => self.abort(alert.Code.inner.raw(), output)
+        Report { consumed: 0, produced: sealed.length, plain: 0, alert: alert.Code.none.raw(), stage: alert.Stage.ready.raw(), event: step.event }
+    }
+    pub fn close(self: &var Self, output: &var [u8]) -> Report {
+        early self.stopped() => reply(0, 0, 0, status(&self.engine).stage)
+        const notice = record.Notice { level: alert.Grade.soft.raw(), code: alert.Code.close.raw() }
+        const produced = record.notify(&var self.writer, notice, self.queue.live == 0, output)
+        self.drop(true, alert.Code.close.raw())
+        Report { consumed: 0, produced, plain: 0, alert: alert.Code.close.raw(), stage: alert.Stage.closed.raw(), event: 0 }
+    }
+    pub fn secrets(self: &Self) -> schedule.Secrets {
+        secrets(&self.engine)
+    }
+    pub fn packet(self: &Self, sender: bool) -> schedule.Material {
+        self.engine.packet(sender)
+    }
+    pub fn status(self: &Self) -> state.Status {
+        status(&self.engine)
+    }
+    pub fn counts(self: &Self) -> Counts {
+        Counts { read: record.count(&self.reader), write: record.count(&self.writer) }
+    }
+    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+        self.engine.protocol(output)
+    }
+    pub fn key(self: &Self) -> [u8; 32] {
+        self.engine.key()
+    }
+    pub fn ticket(self: &Self, output: &var [u8]) -> state.Ticket {
+        self.engine.ticket(output)
+    }
+}

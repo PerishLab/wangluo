@@ -48,3 +48,20 @@
 | `trust.guard` | RFC 6125 / WebPKI `SubjectAltName` 主机名匹配（绝不回退 CN；单层最左通配符 `*.example.com`；裸 IP 仅精确匹配 `iPAddress`） |
 | `trust.armor` | 基于 `wenzi.base` 的严格 PEM `CERTIFICATE` 块与多证书信任锚集合加载器（拒绝损坏 Base64 与尾部垃圾） |
 | `trust.chain` | 有界证书路径构建与逐级验签引擎（最大链深 8、环路检测、显式外部 `now: u64`、CA 约束与叶子 `serverAuth` / 签名用途核验） |
+
+### `secure/`（N3 唯 TLS 1.3 Sans-I/O 引擎与 QUIC 密钥导出接缝）
+
+以纯内存确定性 `Pull / Push` 交付唯 RFC 8446 TLS 1.3 客户端握手状态机、与记录层物理分家的密钥调度器/QUIC 导出接缝及 AEAD 记录层保护（仅提议与协商 `TLS_AES_128_GCM_SHA256 (0x1301)` 与 `TLS_CHACHA20_POLY1305_SHA256 (0x1303)`，物理拒止 TLS `<= 1.2`、降级哨兵与静态 RSA，全程消费 `perish/enigma` 与 `wangluo.trust` 零豁免验链）。
+
+| 模块 | 契约 |
+| --- | --- |
+| `secure.alert` | TLS 1.3 协议常量、警报编码、HRR 特殊随机与 RFC 8446 §4.1.3 降级哨兵判定、常量时间比对与敏感内存清零擦除 |
+| `secure.digest` | 转录哈希状态机，支持 `HelloRetryRequest` 时按 RFC 8446 §4.4.1 将首条 `ClientHello` 折叠为 `message_hash (0xFE)` |
+| `secure.schedule` | RFC 8446 §7.1 `HKDF-Expand-Label` / `Derive-Secret` 密钥调度器、`KeyUpdate` 流量密钥自举演进及 RFC 9001 QUIC `quic key`/`quic iv`/`quic hp` 导出接缝 |
+| `secure.cipher` | TLS 1.3 AEAD 记录层保护（AES-128-GCM / ChaCha20-Poly1305、64 位序列号防溢出与 nonce 异或、内层去零填充与全零拒绝、验签失败即刻擦除） |
+| `secure.record` | `TLSPlaintext` / `TLSCiphertext` 边界扫描（严格限制 `<= 16384 + 256`）、明文/加密成帧与警报编码输出 |
+| `secure.offer` | 确定性 `ClientHello` 构造（显式注入 `random` 与 X25519 私钥，裸 IP 自动省略 SNI）与严格 `ServerHello` / `HelloRetryRequest` 校验 |
+| `secure.message` | `EncryptedExtensions`、`Certificate`、`CertificateVerify`（拒绝 RSA PKCS#1 v1.5）、`Finished`、`NewSessionTicket` 与 `KeyUpdate` 编解码与验签 |
+| `secure.state` | 握手事件掩码、外部策略视图（`host` / `protocol` / `roots` / `now`）与 `wangluo.trust` 裁决到 TLS Alert 的确定性映射 |
+| `secure.engine` | 与记录层解耦的纯握手状态机与流量密钥提供者（独立吐出 `Early` / `Handshake` / `Application` 流量秘密、`exporter_master_secret` 与 QUIC 密钥材料） |
+| `secure.client` | 端到端 Sans-I/O TLS 1.3 记录层客户端（兼容中间 `CCS`、合并握手记录拆帧、双向 `KeyUpdate`、优雅 `close_notify` 及终态错误锁死与擦除） |
