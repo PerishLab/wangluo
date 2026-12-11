@@ -1,0 +1,189 @@
+import wangluo.secure.alert
+import wangluo.wire.{code, token}
+
+pub const bytes: usize = 4096
+pub const limit: usize = 32
+const zero: u8 = 0
+const ceiling: u64 = 18446744073709551615
+const radix: u64 = 16
+
+enum Phase: u8 {
+    size = 0
+    data = 1
+    feed = 2
+    line = 3
+    trailer = 4
+    done = 5
+    failed = 6
+}
+
+Phase : Copy {}
+
+pub struct Step {
+    pub consumed: usize
+    pub written: usize
+    pub stage: u8
+    pub fault: u8
+}
+
+Step : Copy {}
+
+struct Cursor {
+    used: usize
+    extra: usize
+    phase: u8
+    fault: u8
+}
+
+pub struct Decoder {
+    line: List<u8>
+    cursor: Cursor
+    left: u64
+}
+
+fn measure(line: &[u8]) -> Option<u64> {
+    early line.len() == 0 => Option.none
+    let total: u64 = 0
+    let count: usize = 0
+    for index in 0..line.len() {
+        const nibble = token.hex(line[index])
+        early nibble == 255 => break
+        const add = nibble.into<u64>()
+        early total > (ceiling - add) / radix => Option.none
+        total = total * radix + add
+        count += 1
+    }
+    early count == 0 => Option.none
+    early count == line.len() => Option.some(total)
+    let cursor = count
+    loop {
+        early cursor >= line.len() || token.class(line[cursor]) != 1 => break
+        cursor += 1
+    }
+    early cursor >= line.len() || line[cursor] != code.Mark.cut.raw() => Option.none
+    early !token.clean(&line[cursor + 1..]) => Option.none
+    Option.some(total)
+}
+
+fn parse(full: &[u8]) -> Option<u64> {
+    early !token.ended(full) => Option.none
+    measure(&full[..full.len() - 2])
+}
+
+fn trailer(full: &[u8], count: usize) -> u8 {
+    early !token.ended(full) => code.Fault.chunk.raw()
+    const body = &full[..full.len() - 2]
+    early body.len() == 0 => code.Fault.none.raw()
+    early token.class(body[0]) == 1 => code.Fault.fold.raw()
+    early count >= limit => code.Fault.limit.raw()
+    const colon = switch token.locate(body, code.Mark.colon.raw()) {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early colon == 0 => code.Fault.header.raw()
+    const name = &body[..colon]
+    const value = &body[colon + 1..]
+    early !token.word(name) || !token.clean(value) => code.Fault.header.raw()
+    early token.framed(name) != 0 => code.Fault.conflict.raw()
+    code.Fault.none.raw()
+}
+
+fn stage(phase: u8) -> u8 {
+    early phase == Phase.done.raw() => code.Stage.done.raw()
+    early phase == Phase.failed.raw() => code.Stage.failed.raw()
+    code.Stage.body.raw()
+}
+
+Decoder : Self {
+    pub fn create() -> Decoder {
+        Decoder {
+            line: List.filled(bytes, zero),
+            cursor: Cursor { used: 0, extra: 0, phase: Phase.size.raw(), fault: code.Fault.none.raw() },
+            left: 0,
+        }
+    }
+    pub fn reset(self: &var Self) {
+        self.cursor.used = 0
+        self.cursor.extra = 0
+        self.cursor.phase = Phase.size.raw()
+        self.cursor.fault = code.Fault.none.raw()
+        self.left = 0
+    }
+    pub fn extra(self: &Self) -> usize {
+        self.cursor.extra
+    }
+    fn fail(self: &var Self, fault: u8) {
+        self.cursor.phase = Phase.failed.raw()
+        self.cursor.fault = fault
+    }
+    fn transit(self: &var Self, phase: u8) {
+        self.cursor.phase = phase
+    }
+    fn header(self: &var Self) {
+        const parsed = switch parse(&self.line[..self.cursor.used]) {
+            Option.some(found) => found
+            Option.none => ceiling
+        }
+        self.cursor.used = 0
+        early parsed == ceiling => self.fail(code.Fault.chunk.raw())
+        early parsed == 0 => self.transit(Phase.trailer.raw())
+        self.left = parsed
+        self.cursor.phase = Phase.data.raw()
+    }
+    fn footer(self: &var Self) {
+        const used = self.cursor.used
+        const fault = trailer(&self.line[..used], self.cursor.extra)
+        self.cursor.used = 0
+        early fault != code.Fault.none.raw() => self.fail(fault)
+        early used == 2 => self.transit(Phase.done.raw())
+        self.cursor.extra += 1
+    }
+    fn push(self: &var Self, byte: u8) {
+        early byte == code.Mark.null.raw() => self.fail(code.Fault.chunk.raw())
+        early self.cursor.used >= bytes => self.fail(code.Fault.limit.raw())
+        self.line[self.cursor.used] = byte
+        self.cursor.used += 1
+        early byte != code.Mark.line.raw()
+        early self.cursor.phase == Phase.size.raw() => self.header()
+        self.footer()
+    }
+    fn expect(self: &var Self, byte: u8, want: u8, next: u8) {
+        early byte != want => self.fail(code.Fault.chunk.raw())
+        self.cursor.phase = next
+    }
+    fn step(self: &var Self, byte: u8) {
+        const phase = self.cursor.phase
+        early phase == Phase.feed.raw() => self.expect(byte, code.Mark.feed.raw(), Phase.line.raw())
+        early phase == Phase.line.raw() => self.expect(byte, code.Mark.line.raw(), Phase.size.raw())
+        self.push(byte)
+    }
+    fn copy(self: &var Self, input: &[u8], output: &var [u8]) -> usize {
+        const take = token.clip(input.len(), output.len(), self.left)
+        alert.copy(&input[..take], &var output[..take])
+        self.left -= take.into<u64>()
+        self.cursor.phase = token.pick(self.left == 0, Phase.feed.raw(), Phase.data.raw())
+        take
+    }
+    fn move(self: &var Self, input: &[u8], output: &var [u8]) -> usize {
+        early self.cursor.phase != Phase.data.raw() => 0
+        self.copy(input, output)
+    }
+    pub fn feed(self: &var Self, input: &[u8], output: &var [u8]) -> Step {
+        let consumed: usize = 0
+        let written: usize = 0
+        loop {
+            const phase = self.cursor.phase
+            early phase == Phase.done.raw() || phase == Phase.failed.raw() => break
+            early consumed >= input.len() => break
+            early phase == Phase.data.raw() && written >= output.len() => break
+            const moved = self.move(&input[consumed..], &var output[written..])
+            consumed += moved
+            written += moved
+            early phase == Phase.data.raw() => continue
+            const byte = input[consumed]
+            consumed += 1
+            self.step(byte)
+        }
+        Step { consumed, written, stage: stage(self.cursor.phase), fault: self.cursor.fault }
+    }
+}

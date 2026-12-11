@@ -1,0 +1,298 @@
+import wangluo.secure.alert
+import wangluo.wire.{code, token}
+
+pub const line: usize = 8192
+pub const data: usize = 32768
+pub const kind: usize = 256
+pub const last: usize = 512
+const zero: u8 = 0
+
+enum Flag: u8 {
+    skip = 1
+    filled = 2
+    ready = 4
+    delay = 8
+}
+
+Flag : Copy {}
+
+enum Mask: u8 {
+    done = 3
+    shift = 4
+    all = 255
+}
+
+Mask : Copy {}
+
+enum Order: u8 {
+    first = 0xef
+    second = 0xbb
+    third = 0xbf
+}
+
+Order : Copy {}
+
+pub enum Stage: u8 {
+    more = 0
+    ready = 1
+    failed = 2
+}
+
+Stage : Copy {}
+
+pub struct Step {
+    pub consumed: usize
+    pub stage: u8
+    pub fault: u8
+    pub retry: u64
+    pub delay: bool
+}
+
+Step : Copy {}
+
+struct State {
+    line: usize
+    data: usize
+    kind: usize
+    last: usize
+    flags: u8
+    fault: u8
+}
+
+pub struct Reader {
+    line: List<u8>
+    data: List<u8>
+    kind: List<u8>
+    last: List<u8>
+    state: State
+    retry: u64
+}
+
+fn store(flags: u8, value: u8) -> u8 {
+    (flags & 15) | ((value & Mask.done.raw()) << Mask.shift.raw())
+}
+
+fn colon(bytes: &[u8]) -> usize {
+    switch token.locate(bytes, code.Mark.colon.raw()) {
+        Option.some(found) => found
+        Option.none => bytes.len()
+    }
+}
+
+fn clean(bytes: &[u8]) -> bool {
+    switch token.locate(bytes, code.Mark.null.raw()) {
+        Option.some(found) => found >= bytes.len()
+        Option.none => true
+    }
+}
+
+fn field(name: &[u8]) -> u8 {
+    const event: [u8; 5] = [101, 118, 101, 110, 116]
+    const payload: [u8; 4] = [100, 97, 116, 97]
+    const identity: [u8; 2] = [105, 100]
+    const retry: [u8; 5] = [114, 101, 116, 114, 121]
+    early alert.same(name, &event) => 1
+    early alert.same(name, &payload) => 2
+    early alert.same(name, &identity) => 3
+    early alert.same(name, &retry) => 4
+    0
+}
+
+fn write(source: &[u8], output: &var [u8]) -> Option<usize> {
+    early output.len() < source.len() => Option.none
+    alert.copy(source, &var output[..source.len()])
+    Option.some(source.len())
+}
+
+Reader : Self {
+    pub fn create() -> Reader {
+        Reader {
+            line: List.filled(line, zero),
+            data: List.filled(data, zero),
+            kind: List.filled(kind, zero),
+            last: List.filled(last, zero),
+            state: State { line: 0, data: 0, kind: 0, last: 0, flags: 0, fault: code.Fault.none.raw() },
+            retry: 0,
+        }
+    }
+    fn fail(self: &var Self, fault: u8) {
+        self.state.fault = fault
+    }
+    fn clear(self: &var Self) {
+        self.state.data = 0
+        self.state.kind = 0
+        self.state.flags = self.state.flags & (Mask.all.raw() - Flag.filled.raw() - Flag.ready.raw())
+    }
+    fn push(self: &var Self, byte: u8) {
+        early self.state.fault != code.Fault.none.raw()
+        early self.state.line >= line => self.fail(code.Fault.limit.raw())
+        self.line[self.state.line] = byte
+        self.state.line += 1
+    }
+    fn save(self: &var Self, start: usize, end: usize) {
+        const width = end - start
+        early width > kind => self.fail(code.Fault.limit.raw())
+        alert.copy(&self.line[start..end], &var self.kind[..width])
+        self.state.kind = width
+    }
+    fn join(self: &var Self, start: usize, end: usize) {
+        const width = end - start
+        self.data[self.state.data] = code.Mark.line.raw()
+        self.state.data += 1
+        alert.copy(&self.line[start..end], &var self.data[self.state.data..self.state.data + width])
+        self.state.data += width
+    }
+    fn add(self: &var Self, start: usize, end: usize) {
+        const width = end - start
+        const extra = token.one(token.has(self.state.flags, Flag.filled.raw()))
+        early self.state.data + extra + width > data => self.fail(code.Fault.limit.raw())
+        early extra == 1 => self.join(start, end)
+        alert.copy(&self.line[start..end], &var self.data[self.state.data..self.state.data + width])
+        self.state.data += width
+        self.state.flags = self.state.flags | Flag.filled.raw()
+    }
+    fn mark(self: &var Self, start: usize, end: usize) {
+        const width = end - start
+        early !clean(&self.line[start..end])
+        early width > last => self.fail(code.Fault.limit.raw())
+        alert.copy(&self.line[start..end], &var self.last[..width])
+        self.state.last = width
+    }
+    fn record(self: &var Self, value: u64) {
+        self.retry = value
+        self.state.flags = self.state.flags | Flag.delay.raw()
+    }
+    fn wait(self: &var Self, start: usize, end: usize) {
+        const ceiling: u64 = 18446744073709551615
+        const parsed = switch token.parse(&self.line[start..end], false) {
+            Option.some(found) => found
+            Option.none => ceiling
+        }
+        early parsed == ceiling
+        self.record(parsed)
+    }
+    fn apply(self: &var Self, tag: u8, start: usize, end: usize) {
+        early tag == 1 => self.save(start, end)
+        early tag == 2 => self.add(start, end)
+        early tag == 3 => self.mark(start, end)
+        early tag == 4 => self.wait(start, end)
+    }
+    fn fire(self: &var Self) -> bool {
+        self.state.flags = self.state.flags | Flag.ready.raw()
+        true
+    }
+    fn blank(self: &var Self) -> bool {
+        early token.has(self.state.flags, Flag.filled.raw()) => self.fire()
+        self.state.kind = 0
+        false
+    }
+    fn dispatch(self: &var Self) -> bool {
+        const length = self.state.line
+        self.state.line = 0
+        early length == 0 => self.blank()
+        early self.line[0] == code.Mark.colon.raw() => false
+        const split = colon(&self.line[..length])
+        const tag = field(&self.line[..split])
+        early tag == 0 => false
+        const base = token.clip(split + 1, length, length.into<u64>())
+        const offset = base + token.one(base < length && self.line[base] == code.Mark.space.raw())
+        self.apply(tag, offset, length)
+        false
+    }
+    fn plain(self: &var Self, byte: u8) -> bool {
+        early byte == code.Mark.feed.raw() => self.enter()
+        early byte == code.Mark.line.raw() => self.dispatch()
+        self.push(byte)
+        false
+    }
+    fn after(self: &var Self, byte: u8) -> bool {
+        self.state.flags = self.state.flags & (Mask.all.raw() - Flag.skip.raw())
+        early byte == code.Mark.line.raw() => false
+        self.plain(byte)
+    }
+    fn enter(self: &var Self) -> bool {
+        self.state.flags = self.state.flags | Flag.skip.raw()
+        self.dispatch()
+    }
+    fn consume(self: &var Self, byte: u8) -> bool {
+        early token.has(self.state.flags, Flag.skip.raw()) => self.after(byte)
+        self.plain(byte)
+    }
+    fn hold(self: &var Self, value: u8) -> bool {
+        self.state.flags = store(self.state.flags, value)
+        false
+    }
+    fn prefix(self: &var Self, byte: u8, phase: u8) -> bool {
+        early phase == 0 && byte == Order.first.raw() => self.hold(1)
+        early phase == 1 && byte == Order.second.raw() => self.hold(2)
+        self.state.flags = store(self.state.flags, Mask.done.raw())
+        early phase == 2 && byte == Order.third.raw() => false
+        early phase == 1 => self.replay(byte, false)
+        early phase == 2 => self.replay(byte, true)
+        self.consume(byte)
+    }
+    fn maybe(self: &var Self, both: bool) {
+        early !both
+        self.push(Order.second.raw())
+    }
+    fn replay(self: &var Self, byte: u8, both: bool) -> bool {
+        self.push(Order.first.raw())
+        self.maybe(both)
+        self.consume(byte)
+    }
+    fn intake(self: &var Self, byte: u8) -> bool {
+        const phase = (self.state.flags >> Mask.shift.raw()) & Mask.done.raw()
+        early phase == Mask.done.raw() => self.consume(byte)
+        self.prefix(byte, phase)
+    }
+    fn absorb(self: &var Self, input: &[u8], index: usize) -> usize {
+        early !token.has(self.state.flags, Flag.skip.raw()) => index
+        early index >= input.len() || input[index] != code.Mark.line.raw() => index
+        self.state.flags = self.state.flags & (Mask.all.raw() - Flag.skip.raw())
+        index + 1
+    }
+    fn emit(self: &var Self, input: &[u8], consumed: usize) -> Step {
+        const next = self.absorb(input, consumed)
+        Step { consumed: next, stage: Stage.ready.raw(), fault: code.Fault.none.raw(), retry: self.retry, delay: token.has(self.state.flags, Flag.delay.raw()) }
+    }
+    fn reset(self: &var Self) {
+        early !token.has(self.state.flags, Flag.ready.raw())
+        self.clear()
+    }
+    pub fn feed(self: &var Self, input: &[u8]) -> Step {
+        early self.state.fault != code.Fault.none.raw() => Step { consumed: 0, stage: Stage.failed.raw(), fault: self.state.fault, retry: self.retry, delay: token.has(self.state.flags, Flag.delay.raw()) }
+        self.reset()
+        let consumed: usize = 0
+        for index in 0..input.len() {
+            const byte = input[index]
+            consumed += 1
+            const hit = self.intake(byte)
+            early self.state.fault != code.Fault.none.raw() => Step { consumed, stage: Stage.failed.raw(), fault: self.state.fault, retry: self.retry, delay: token.has(self.state.flags, Flag.delay.raw()) }
+            early hit => self.emit(input, consumed)
+        }
+        Step { consumed, stage: Stage.more.raw(), fault: code.Fault.none.raw(), retry: self.retry, delay: token.has(self.state.flags, Flag.delay.raw()) }
+    }
+    pub fn close(self: &var Self) {
+        self.state.line = 0
+        self.clear()
+    }
+    pub fn kind(self: &Self, output: &var [u8]) -> Option<usize> {
+        const default: [u8; 7] = [109, 101, 115, 115, 97, 103, 101]
+        early self.state.kind == 0 => write(&default, output)
+        write(&self.kind[..self.state.kind], output)
+    }
+    pub fn data(self: &Self, output: &var [u8]) -> Option<usize> {
+        write(&self.data[..self.state.data], output)
+    }
+    pub fn last(self: &Self, output: &var [u8]) -> Option<usize> {
+        write(&self.last[..self.state.last], output)
+    }
+    pub fn retry(self: &Self) -> Option<u64> {
+        early !token.has(self.state.flags, Flag.delay.raw()) => Option.none
+        Option.some(self.retry)
+    }
+    pub fn done(self: &Self) -> bool {
+        const marker: [u8; 6] = [91, 68, 79, 78, 69, 93]
+        alert.same(&self.data[..self.state.data], &marker)
+    }
+}

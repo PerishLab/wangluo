@@ -1,0 +1,246 @@
+import wangluo.secure.{alert, state}
+import wangluo.wire.{chunk, code, header, token}
+
+const turns: u8 = 8
+const head: u8 = 1
+const policy: u8 = 2
+const reuse: u8 = 4
+const mask: u8 = 255
+
+pub struct Step {
+    pub consumed: usize
+    pub written: usize
+    pub stage: u8
+    pub fault: u8
+    pub event: u8
+    pub reuse: bool
+}
+
+Step : Copy {}
+
+pub struct Status {
+    pub version: u8
+    pub status: u16
+    pub notice: u16
+    pub body: u8
+    pub length: u64
+}
+
+Status : Copy {}
+
+struct State {
+    stage: u8
+    fault: u8
+    body: u8
+    flags: u8
+    notice: u16
+    count: u8
+}
+
+struct Tally {
+    consumed: usize
+    written: usize
+    event: u8
+}
+
+pub struct Client {
+    parser: header.Parser
+    chunk: chunk.Decoder
+    state: State
+    left: u64
+}
+
+fn lookup(want: &[u8], output: &var [u8], parser: &header.Parser) -> Option<usize> {
+    parser.find(want, output)
+}
+
+fn clear(parser: &var header.Parser, decoder: &var chunk.Decoder) {
+    parser.reset()
+    decoder.reset()
+}
+
+fn wipe(flag: bool, parser: &var header.Parser) {
+    early !flag
+    parser.reset()
+}
+
+fn intake(input: &[u8], parser: &var header.Parser) -> header.Step {
+    parser.feed(input)
+}
+
+fn decode(input: &[u8], output: &var [u8], decoder: &var chunk.Decoder) -> chunk.Step {
+    decoder.feed(input, output)
+}
+
+Tally : Self {
+    fn drain(self: &var Self, input: &[u8], output: &var [u8]) -> bool {
+        early output.len() == 0 => false
+        const take = token.clip(input.len(), output.len(), input.len().into<u64>())
+        alert.copy(&input[..take], &var output[..take])
+        self.consumed += take
+        self.written += take
+        self.event = self.event | state.bit(take > 0, code.Event.data.raw())
+        take > 0
+    }
+}
+
+Client : Self {
+    pub fn create() -> Client {
+        Client {
+            parser: header.Parser.create(),
+            chunk: chunk.Decoder.create(),
+            state: State { stage: code.Stage.idle.raw(), fault: code.Fault.none.raw(), body: code.Body.none.raw(), flags: 0, notice: 0, count: 0 },
+            left: 0,
+        }
+    }
+    pub fn begin(self: &var Self, method: bool) -> bool {
+        const idle = self.state.stage == code.Stage.idle.raw()
+        const ready = self.state.stage == code.Stage.done.raw() && token.has(self.state.flags, reuse)
+        early !idle && !ready => false
+        clear(&var self.parser, &var self.chunk)
+        self.state.stage = code.Stage.head.raw()
+        self.state.fault = code.Fault.none.raw()
+        self.state.body = code.Body.none.raw()
+        self.state.flags = state.bit(method, head)
+        self.state.notice = 0
+        self.state.count = 0
+        self.left = 0
+        true
+    }
+    fn fail(self: &var Self, fault: u8) {
+        self.state.stage = code.Stage.failed.raw()
+        self.state.fault = fault
+        self.state.flags = self.state.flags & (mask - reuse)
+    }
+    fn complete(self: &var Self, tally: &var Tally) {
+        self.state.stage = code.Stage.done.raw()
+        const keep = token.has(self.state.flags, policy)
+        self.state.flags = (self.state.flags & (mask - reuse)) | state.bit(keep, reuse)
+        tally.event = tally.event | code.Event.done.raw()
+    }
+    fn notice(self: &var Self, status: u16, tally: &var Tally) {
+        early self.state.count >= turns => self.fail(code.Fault.limit.raw())
+        self.state.notice = status
+        self.state.count += 1
+        tally.event = tally.event | code.Event.notice.raw()
+        wipe(true, &var self.parser)
+    }
+    fn finish(self: &var Self, tally: &var Tally) {
+        const verdict = self.parser.decide(token.has(self.state.flags, head))
+        early !verdict.valid => self.fail(verdict.fault)
+        const status = self.parser.code()
+        early status >= 100 && status <= 199 => self.notice(status, tally)
+        tally.event = tally.event | code.Event.head.raw()
+        self.state.body = verdict.body
+        self.state.flags = (self.state.flags & (mask - policy)) | state.bit(verdict.keep, policy)
+        self.left = verdict.length
+        const zero = verdict.body == code.Body.none.raw() || (verdict.body == code.Body.fixed.raw() && verdict.length == 0)
+        early zero => self.complete(tally)
+        self.state.stage = code.Stage.body.raw()
+    }
+    fn advance(self: &var Self, input: &[u8], tally: &var Tally) -> bool {
+        const step = intake(input, &var self.parser)
+        tally.consumed += step.consumed
+        early step.stage == code.Stage.failed.raw() => self.stop(step.fault)
+        early step.stage != code.Stage.done.raw() => true
+        self.finish(tally)
+        true
+    }
+    fn stop(self: &var Self, fault: u8) -> bool {
+        self.fail(fault)
+        false
+    }
+    fn done(self: &var Self, tally: &var Tally) -> bool {
+        self.complete(tally)
+        false
+    }
+    fn fixed(self: &var Self, input: &[u8], output: &var [u8], tally: &var Tally) -> bool {
+        early output.len() == 0 => false
+        const take = token.clip(input.len(), output.len(), self.left)
+        alert.copy(&input[..take], &var output[..take])
+        tally.consumed += take
+        tally.written += take
+        self.left -= take.into<u64>()
+        tally.event = tally.event | state.bit(take > 0, code.Event.data.raw())
+        early self.left == 0 => self.done(tally)
+        take > 0
+    }
+    fn stream(self: &var Self, input: &[u8], output: &var [u8], tally: &var Tally) -> bool {
+        const step = decode(input, output, &var self.chunk)
+        tally.consumed += step.consumed
+        tally.written += step.written
+        tally.event = tally.event | state.bit(step.written > 0, code.Event.data.raw())
+        early step.stage == code.Stage.failed.raw() => self.stop(step.fault)
+        early step.stage == code.Stage.done.raw() => self.done(tally)
+        step.consumed > 0 || step.written > 0
+    }
+    fn body(self: &var Self, input: &[u8], output: &var [u8], tally: &var Tally) -> bool {
+        early self.state.body == code.Body.fixed.raw() => self.fixed(input, output, tally)
+        early self.state.body == code.Body.chunk.raw() => self.stream(input, output, tally)
+        tally.drain(input, output)
+    }
+    fn step(self: &var Self, input: &[u8], output: &var [u8], tally: &var Tally) -> bool {
+        early self.state.stage == code.Stage.head.raw() => self.advance(input, tally)
+        self.body(input, output, tally)
+    }
+    pub fn feed(self: &var Self, input: &[u8], output: &var [u8]) -> Step {
+        const active = self.state.stage == code.Stage.head.raw() || self.state.stage == code.Stage.body.raw()
+        early !active => Step { consumed: 0, written: 0, stage: self.state.stage, fault: self.state.fault, event: code.Event.none.raw(), reuse: token.has(self.state.flags, reuse) }
+        let tally = Tally { consumed: 0, written: 0, event: code.Event.none.raw() }
+        loop {
+            const stage = self.state.stage
+            early stage == code.Stage.done.raw() || stage == code.Stage.failed.raw() => break
+            early tally.consumed >= input.len() => break
+            const moved = self.step(&input[tally.consumed..], &var output[tally.written..], &var tally)
+            early !moved => break
+        }
+        Step { consumed: tally.consumed, written: tally.written, stage: self.state.stage, fault: self.state.fault, event: tally.event, reuse: token.has(self.state.flags, reuse) }
+    }
+    fn ended(self: &var Self) -> Step {
+        self.state.stage = code.Stage.done.raw()
+        Step { consumed: 0, written: 0, stage: self.state.stage, fault: code.Fault.none.raw(), event: code.Event.done.raw(), reuse: false }
+    }
+    fn cut(self: &var Self) -> Step {
+        self.fail(code.Fault.short.raw())
+        Step { consumed: 0, written: 0, stage: self.state.stage, fault: self.state.fault, event: code.Event.none.raw(), reuse: false }
+    }
+    pub fn close(self: &var Self) -> Step {
+        self.state.flags = self.state.flags & (mask - reuse)
+        early self.state.stage == code.Stage.body.raw() && self.state.body == code.Body.close.raw() => self.ended()
+        early self.state.stage == code.Stage.head.raw() || self.state.stage == code.Stage.body.raw() => self.cut()
+        Step { consumed: 0, written: 0, stage: self.state.stage, fault: self.state.fault, event: code.Event.none.raw(), reuse: false }
+    }
+    pub fn status(self: &Self) -> Status {
+        Status {
+            version: self.parser.version(),
+            status: self.parser.code(),
+            notice: self.state.notice,
+            body: self.state.body,
+            length: self.left,
+        }
+    }
+    pub fn keep(self: &Self) -> bool {
+        token.has(self.state.flags, reuse)
+    }
+    pub fn stage(self: &Self) -> u8 {
+        self.state.stage
+    }
+    pub fn fault(self: &Self) -> u8 {
+        self.state.fault
+    }
+    pub fn count(self: &Self) -> usize {
+        self.parser.count()
+    }
+    pub fn extra(self: &Self) -> usize {
+        self.chunk.extra()
+    }
+    pub fn name(self: &Self, index: usize, output: &var [u8]) -> Option<usize> {
+        self.parser.name(index, output)
+    }
+    pub fn value(self: &Self, index: usize, output: &var [u8]) -> Option<usize> {
+        self.parser.value(index, output)
+    }
+    pub fn find(self: &Self, want: &[u8], output: &var [u8]) -> Option<usize> {
+        lookup(want, output, &self.parser)
+    }
+}

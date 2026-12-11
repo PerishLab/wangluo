@@ -1,0 +1,244 @@
+import wangluo.name.text
+import wangluo.secure.alert
+import wangluo.wire.{code, guard, token}
+
+pub const bytes: usize = 16384
+pub const lines: usize = 64
+const zero: u8 = 0
+const stride: usize = 8
+
+pub struct Step {
+    pub consumed: usize
+    pub stage: u8
+    pub fault: u8
+}
+
+Step : Copy {}
+
+struct Meta {
+    used: usize
+    line: usize
+    count: usize
+    version: u8
+    status: u16
+    stage: u8
+}
+
+pub struct Parser {
+    buffer: List<u8>
+    spans: List<u8>
+    meta: Meta
+    track: guard.Track
+    fault: u8
+}
+
+fn prefix(line: &[u8]) -> Option<u8> {
+    const banner: [u8; 7] = [72, 84, 84, 80, 47, 49, 46]
+    const head: usize = 12
+    early line.len() < head => Option.none
+    early !alert.same(&line[..banner.len()], &banner) => Option.none
+    const minor = line[banner.len()]
+    early minor == code.Mark.zero.raw() => Option.some(code.Version.zero.raw())
+    early minor == 49 => Option.some(code.Version.one.raw())
+    Option.none
+}
+
+fn status(line: &[u8]) -> Option<u16> {
+    const start: usize = 8
+    const digits: usize = 3
+    let at = start
+    early line[at] != code.Mark.space.raw() => Option.none
+    at += 1
+    let value: u16 = 0
+    for step in 0..digits {
+        const byte = line[at + step]
+        early token.class(byte) != 2 => Option.none
+        value = value * 10 + (byte - code.Mark.zero.raw()).into<u16>()
+    }
+    at += digits
+    early value < 100 || value > 599 => Option.none
+    early line.len() == at => Option.some(value)
+    early line[at] != code.Mark.space.raw() => Option.none
+    at += 1
+    early !token.clean(&line[at..]) => Option.none
+    Option.some(value)
+}
+
+struct Parsed {
+    span: code.Span
+    fault: u8
+}
+
+Parsed : Copy {}
+
+fn parse(buffer: &[u8], start: usize, end: usize, count: usize) -> Parsed {
+    const empty = code.Span { start: 0, end: 0, value: 0, stop: 0 }
+    const line = &buffer[start..end]
+    early token.class(line[0]) == 1 => Parsed { span: empty, fault: code.Fault.fold.raw() }
+    early count >= lines => Parsed { span: empty, fault: code.Fault.limit.raw() }
+    const colon = switch token.locate(line, code.Mark.colon.raw()) {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early colon == 0 => Parsed { span: empty, fault: code.Fault.header.raw() }
+    const name = &line[..colon]
+    const raw = &line[colon + 1..]
+    early !token.word(name) || !token.clean(raw) => Parsed { span: empty, fault: code.Fault.header.raw() }
+    const trim = token.trim(raw)
+    const base = start + colon + 1
+    const span = code.Span { start, end: start + colon, value: base + trim.start, stop: base + trim.end }
+    Parsed { span, fault: code.Fault.none.raw() }
+}
+
+fn save(spans: &var [u8], index: usize, span: code.Span) {
+    let at = index * stride
+    alert.store(span.start.as<u16>(), spans, at)
+    at += 2
+    alert.store(span.end.as<u16>(), spans, at)
+    at += 2
+    alert.store(span.value.as<u16>(), spans, at)
+    at += 2
+    alert.store(span.stop.as<u16>(), spans, at)
+}
+
+fn reset(track: &var guard.Track) {
+    track.reset()
+}
+
+fn observe(track: &var guard.Track, name: &[u8], value: &[u8]) {
+    track.observe(name, value)
+}
+
+Parser : Self {
+    fn load(self: &Self, index: usize) -> code.Span {
+        const spans = &self.spans[..lines * stride]
+        let at = index * stride
+        const start = alert.load(spans, at).into<usize>()
+        at += 2
+        const end = alert.load(spans, at).into<usize>()
+        at += 2
+        const value = alert.load(spans, at).into<usize>()
+        at += 2
+        const stop = alert.load(spans, at).into<usize>()
+        code.Span { start, end, value, stop }
+    }
+    fn match(self: &Self, want: &[u8]) -> Option<code.Span> {
+        for index in 0..self.meta.count {
+            const span = self.load(index)
+            early text.equal(&self.buffer[span.start..span.end], want) => Option.some(span)
+        }
+        Option.none
+    }
+    pub fn create() -> Parser {
+        Parser {
+            buffer: List.filled(bytes, zero),
+            spans: List.filled(lines * stride, zero),
+            meta: Meta { used: 0, line: 0, count: 0, version: 0, status: 0, stage: code.Stage.idle.raw() },
+            track: guard.Track.fresh(),
+            fault: code.Fault.none.raw(),
+        }
+    }
+    pub fn reset(self: &var Self) {
+        self.meta.used = 0
+        self.meta.line = 0
+        self.meta.count = 0
+        self.meta.version = 0
+        self.meta.status = 0
+        self.meta.stage = code.Stage.idle.raw()
+        reset(&var self.track)
+        self.fault = code.Fault.none.raw()
+    }
+    fn fail(self: &var Self, fault: u8) {
+        self.meta.stage = code.Stage.failed.raw()
+        self.fault = fault
+    }
+    fn complete(self: &var Self) {
+        self.meta.stage = code.Stage.done.raw()
+    }
+    fn head(self: &var Self, start: usize, end: usize) {
+        const version = switch prefix(&self.buffer[start..end]) {
+            Option.some(found) => found
+            Option.none => 255
+        }
+        early version == 255 => self.fail(code.Fault.version.raw())
+        const parsed = switch status(&self.buffer[start..end]) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early parsed == 0 => self.fail(code.Fault.status.raw())
+        self.meta.version = version
+        self.meta.status = parsed
+        self.meta.stage = code.Stage.head.raw()
+    }
+    fn header(self: &var Self, start: usize, end: usize) {
+        early start == end => self.complete()
+        const parsed = parse(&self.buffer[..self.meta.used], start, end, self.meta.count)
+        early parsed.fault != code.Fault.none.raw() => self.fail(parsed.fault)
+        const span = parsed.span
+        save(&var self.spans[..lines * stride], self.meta.count, span)
+        self.meta.count += 1
+        observe(&var self.track, &self.buffer[span.start..span.end], &self.buffer[span.value..span.stop])
+    }
+    fn finish(self: &var Self) {
+        const start = self.meta.line
+        const ok = token.ended(&self.buffer[start..self.meta.used])
+        early !ok => self.fail(code.Fault.header.raw())
+        const end = self.meta.used - 2
+        self.meta.line = self.meta.used
+        early self.meta.stage == code.Stage.idle.raw() => self.head(start, end)
+        self.header(start, end)
+    }
+    fn push(self: &var Self, byte: u8) {
+        early byte == code.Mark.null.raw() => self.fail(code.Fault.header.raw())
+        early self.meta.used >= bytes => self.fail(code.Fault.limit.raw())
+        self.buffer[self.meta.used] = byte
+        self.meta.used += 1
+        early byte != code.Mark.line.raw()
+        self.finish()
+    }
+    pub fn feed(self: &var Self, input: &[u8]) -> Step {
+        early self.meta.stage == code.Stage.done.raw() || self.meta.stage == code.Stage.failed.raw() => Step { consumed: 0, stage: self.meta.stage, fault: self.fault }
+        let consumed: usize = 0
+        for index in 0..input.len() {
+            consumed += 1
+            self.push(input[index])
+            early self.meta.stage == code.Stage.done.raw() || self.meta.stage == code.Stage.failed.raw() => break
+        }
+        Step { consumed, stage: self.meta.stage, fault: self.fault }
+    }
+    pub fn decide(self: &Self, head: bool) -> guard.Policy {
+        self.track.decide(self.meta.version, self.meta.status, head)
+    }
+    pub fn version(self: &Self) -> u8 {
+        self.meta.version
+    }
+    pub fn code(self: &Self) -> u16 {
+        self.meta.status
+    }
+    pub fn count(self: &Self) -> usize {
+        self.meta.count
+    }
+    pub fn name(self: &Self, index: usize, output: &var [u8]) -> Option<usize> {
+        early index >= self.meta.count => Option.none
+        const span = self.load(index)
+        const width = span.end - span.start
+        early output.len() < width => Option.none
+        alert.copy(&self.buffer[span.start..span.end], &var output[..width])
+        Option.some(width)
+    }
+    pub fn value(self: &Self, index: usize, output: &var [u8]) -> Option<usize> {
+        early index >= self.meta.count => Option.none
+        const span = self.load(index)
+        const width = span.stop - span.value
+        early output.len() < width => Option.none
+        alert.copy(&self.buffer[span.value..span.stop], &var output[..width])
+        Option.some(width)
+    }
+    pub fn find(self: &Self, want: &[u8], output: &var [u8]) -> Option<usize> {
+        const span = self.match(want)?
+        const width = span.stop - span.value
+        early output.len() < width => Option.none
+        alert.copy(&self.buffer[span.value..span.stop], &var output[..width])
+        Option.some(width)
+    }
+}

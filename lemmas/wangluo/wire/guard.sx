@@ -1,0 +1,170 @@
+import wangluo.name.text
+import wangluo.wire.{code, token}
+
+const transfer: u8 = 1
+const chunked: u8 = 2
+const fixed: u8 = 4
+const closed: u8 = 8
+const live: u8 = 16
+const mask: u8 = 255
+
+pub struct Policy {
+    pub body: u8
+    pub length: u64
+    pub keep: bool
+    pub fault: u8
+    pub valid: bool
+}
+
+Policy : Copy {}
+
+pub struct Track {
+    pub flags: u8
+    pub chunks: u8
+    pub length: u64
+    pub fault: u8
+}
+
+fn reject(fault: u8) -> Policy {
+    Policy { body: code.Body.close.raw(), length: 0, keep: false, fault, valid: false }
+}
+
+fn accept(body: u8, length: u64, keep: bool) -> Policy {
+    Policy { body, length, keep, fault: code.Fault.none.raw(), valid: true }
+}
+
+fn keep(version: u8, flags: u8) -> bool {
+    early (flags & closed) != 0 => false
+    early version == code.Version.one.raw() => true
+    (flags & live) != 0
+}
+
+fn coding(item: &[u8]) -> u8 {
+    const chunk: [u8; 7] = [99, 104, 117, 110, 107, 101, 100]
+    const zip: [u8; 4] = [103, 122, 105, 112]
+    const pack: [u8; 7] = [100, 101, 102, 108, 97, 116, 101]
+    const compress: [u8; 8] = [99, 111, 109, 112, 114, 101, 115, 115]
+    early text.equal(item, &chunk) => 2
+    early text.equal(item, &zip) || text.equal(item, &pack) || text.equal(item, &compress) => 1
+    0
+}
+
+fn notice(encoding: bool, bounded: bool) -> Policy {
+    early encoding || bounded => reject(code.Fault.conflict.raw())
+    accept(code.Body.none.raw(), 0, false)
+}
+
+Track : Self {
+    pub fn fresh() -> Track {
+        Track { flags: 0, chunks: 0, length: 0, fault: code.Fault.none.raw() }
+    }
+    pub fn reset(self: &var Self) {
+        self.flags = 0
+        self.chunks = 0
+        self.length = 0
+        self.fault = code.Fault.none.raw()
+    }
+    fn mark(self: &var Self) -> bool {
+        self.chunks += 1
+        self.flags = self.flags | chunked
+        true
+    }
+    fn apply(self: &var Self, item: &[u8]) -> bool {
+        early item.len() == 0 || !token.word(item) => false
+        early self.chunks > 0 => false
+        const kind = coding(item)
+        early kind == 0 => false
+        early kind == 2 => self.mark()
+        self.flags = self.flags & (mask - chunked)
+        true
+    }
+    fn store(self: &var Self, parsed: u64) -> bool {
+        early (self.flags & fixed) != 0 => parsed == self.length
+        self.flags = self.flags | fixed
+        self.length = parsed
+        true
+    }
+    fn record(self: &var Self, item: &[u8]) -> bool {
+        switch token.parse(item, true) {
+            Option.some(found) => self.store(found)
+            Option.none => false
+        }
+    }
+    fn raise(self: &var Self, bit: u8) {
+        self.flags = self.flags | bit
+    }
+    fn fail(self: &var Self, bit: u8, error: u8) {
+        self.flags = self.flags | bit
+        self.fault = error
+    }
+    fn connect(self: &var Self, item: &[u8]) {
+        const stop: [u8; 5] = [99, 108, 111, 115, 101]
+        const stay: [u8; 10] = [107, 101, 101, 112, 45, 97, 108, 105, 118, 101]
+        early text.equal(item, &stop) => self.raise(closed)
+        early text.equal(item, &stay) => self.raise(live)
+    }
+    fn parse(self: &var Self, value: &[u8]) {
+        self.flags = self.flags | transfer
+        early value.len() == 0 => self.fail(transfer, code.Fault.coding.raw())
+        let start: usize = 0
+        for index in 0..value.len() + 1 {
+            const end = index == value.len() || value[index] == code.Mark.comma.raw()
+            early !end => continue
+            const span = token.trim(&value[start..index])
+            const item = &value[start + span.start..start + span.end]
+            start = index + 1
+            early !self.apply(item) => self.fail(transfer, code.Fault.coding.raw())
+        }
+    }
+    fn measure(self: &var Self, value: &[u8]) {
+        early value.len() == 0 => self.fail(fixed, code.Fault.length.raw())
+        let start: usize = 0
+        for index in 0..value.len() + 1 {
+            const end = index == value.len() || value[index] == code.Mark.comma.raw()
+            early !end => continue
+            const span = token.trim(&value[start..index])
+            const item = &value[start + span.start..start + span.end]
+            start = index + 1
+            early !self.record(item) => self.fail(fixed, code.Fault.length.raw())
+        }
+    }
+    fn link(self: &var Self, value: &[u8]) {
+        let start: usize = 0
+        for index in 0..value.len() + 1 {
+            const end = index == value.len() || value[index] == code.Mark.comma.raw()
+            early !end => continue
+            const span = token.trim(&value[start..index])
+            const item = &value[start + span.start..start + span.end]
+            start = index + 1
+            self.connect(item)
+        }
+    }
+    fn seen(self: &var Self, bit: u8, value: &[u8]) {
+        early self.fault != code.Fault.none.raw() => self.raise(bit)
+        early bit == transfer => self.parse(value)
+        self.measure(value)
+    }
+    pub fn observe(self: &var Self, name: &[u8], value: &[u8]) {
+        const kind: [u8; 17] = [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103]
+        const size: [u8; 14] = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]
+        const link: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110]
+        early text.equal(name, &kind) => self.seen(transfer, value)
+        early text.equal(name, &size) => self.seen(fixed, value)
+        early text.equal(name, &link) => self.link(value)
+    }
+    pub fn decide(self: &Self, version: u8, status: u16, head: bool) -> Policy {
+        const encoding = (self.flags & transfer) != 0
+        const bounded = (self.flags & fixed) != 0
+        early encoding && bounded => reject(code.Fault.conflict.raw())
+        early self.fault != code.Fault.none.raw() => reject(self.fault)
+        early status >= 100 && status <= 199 => notice(encoding, bounded)
+        early encoding && (self.chunks != 1 || (self.flags & chunked) == 0) => reject(code.Fault.coding.raw())
+        early status == 204 && encoding => reject(code.Fault.conflict.raw())
+        early status == 204 && bounded && self.length != 0 => reject(code.Fault.conflict.raw())
+        const stay = keep(version, self.flags)
+        early head || status == 204 || status == 304 => accept(code.Body.none.raw(), 0, stay)
+        early encoding => accept(code.Body.chunk.raw(), 0, stay)
+        early bounded => accept(code.Body.fixed.raw(), self.length, stay)
+        accept(code.Body.close.raw(), 0, false)
+    }
+}

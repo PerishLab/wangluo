@@ -1,0 +1,110 @@
+pub enum Mark: u8 {
+    null = 0
+    pad = 9
+    line = 10
+    feed = 13
+    space = 32
+    bang = 33
+    hash = 35
+    quote = 39
+    star = 42
+    plus = 43
+    comma = 44
+    dash = 45
+    dot = 46
+    slash = 47
+    zero = 48
+    nine = 57
+    colon = 58
+    cut = 59
+    upper = 65
+    open = 91
+    close = 93
+    roof = 94
+    grave = 96
+    lower = 97
+    pipe = 124
+    wave = 126
+    drop = 127
+}
+
+Mark : Copy {}
+
+pub enum Version: u8 {
+    zero = 0
+    one = 1
+}
+
+Version : Copy {}
+
+pub enum Body: u8 {
+    none = 0
+    fixed = 1
+    chunk = 2
+    close = 3
+}
+
+Body : Copy {}
+
+pub enum Stage: u8 {
+    idle = 0
+    head = 1
+    body = 2
+    done = 3
+    failed = 4
+}
+
+Stage : Copy {}
+
+pub enum Event: u8 {
+    none = 0
+    notice = 1
+    head = 2
+    data = 4
+    done = 8
+}
+
+Event : Copy {}
+
+pub enum Fault: u8 {
+    none = 0
+    method = 1
+    target = 2
+    host = 3
+    header = 4
+    fold = 5
+    version = 6
+    status = 7
+    conflict = 8
+    length = 9
+    coding = 10
+    chunk = 11
+    limit = 12
+    short = 13
+    state = 14
+}
+
+Fault : Copy {}
+
+pub struct Span {
+    pub start: usize
+    pub end: usize
+    pub value: usize
+    pub stop: usize
+}
+
+Span : Copy {}
+
+pub view Table {
+    pub data: &[u8]
+    pub spans: &[Span]
+}
+
+Table : Copy {}
+
+pub struct Range {
+    pub start: usize
+    pub end: usize
+}
+
+Range : Copy {}

@@ -1,0 +1,269 @@
+import wangluo.secure.alert
+import wangluo.wire.{code, token}
+
+const limit: usize = 16384
+const zero: u8 = 0
+
+pub view Plan {
+    pub method: &[u8]
+    pub target: &[u8]
+    pub host: &[u8]
+    pub headers: code.Table
+    pub mode: u8
+}
+
+Plan : Copy {}
+
+pub struct Outcome {
+    pub written: usize
+    pub fault: u8
+    pub valid: bool
+}
+
+Outcome : Copy {}
+
+pub struct Progress {
+    pub consumed: usize
+    pub written: usize
+    pub stage: u8
+    pub fault: u8
+}
+
+Progress : Copy {}
+
+struct Cursor {
+    used: usize
+    sent: usize
+    mode: u8
+    stage: u8
+    fault: u8
+}
+
+struct Count {
+    hosts: usize
+    lengths: usize
+    modes: usize
+    fault: u8
+}
+
+pub struct Sender {
+    head: List<u8>
+    cursor: Cursor
+    left: u64
+}
+
+fn fail(fault: u8) -> Outcome {
+    Outcome { written: 0, fault, valid: false }
+}
+
+struct Writer {
+    at: usize
+}
+
+Writer : Self {
+    fn emit(self: &var Self, text: &[u8], output: &var [u8]) -> bool {
+        early output.len() - self.at < text.len() => false
+        alert.copy(text, &var output[self.at..self.at + text.len()])
+        self.at += text.len()
+        true
+    }
+    fn end(self: &var Self, output: &var [u8]) -> bool {
+        const mark: [u8; 2] = [code.Mark.feed.raw(), code.Mark.line.raw()]
+        self.emit(&mark, output)
+    }
+    fn pair(self: &var Self, name: &[u8], value: &[u8], output: &var [u8]) -> bool {
+        const gap: [u8; 2] = [code.Mark.colon.raw(), code.Mark.space.raw()]
+        early !self.emit(name, output) => false
+        early !self.emit(&gap, output) => false
+        early !self.emit(value, output) => false
+        self.end(output)
+    }
+    fn framing(self: &var Self, mode: u8, length: u64, output: &var [u8]) -> bool {
+        const size: [u8; 14] = [67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104]
+        const kind: [u8; 17] = [84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103]
+        const chunked: [u8; 7] = [99, 104, 117, 110, 107, 101, 100]
+        early mode == code.Body.none.raw() => true
+        early mode == code.Body.chunk.raw() => self.pair(&kind, &chunked, output)
+        let raw: [u8; 20] = [0; 20]
+        const width = switch token.number(length, &var raw) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early width == 0 => false
+        self.pair(&size, &raw[..width], output)
+    }
+}
+
+fn bounds(data: &[u8], span: code.Span) -> bool {
+    early span.start > span.end || span.end > data.len() => false
+    span.value <= span.stop && span.stop <= data.len()
+}
+
+Count : Self {
+    fn mark(self: &var Self, fault: u8) {
+        self.fault = fault
+    }
+    fn bump(self: &var Self, tag: u8) {
+        early tag == 2 => self.add()
+        self.modes += 1
+    }
+    fn add(self: &var Self) {
+        self.lengths += 1
+    }
+    fn inspect(self: &var Self, data: &[u8], span: code.Span) {
+        early !bounds(data, span) => self.mark(code.Fault.header.raw())
+        const name = &data[span.start..span.end]
+        const value = &data[span.value..span.stop]
+        early !token.word(name) || !token.clean(value) => self.mark(code.Fault.header.raw())
+        const tag = token.framed(name)
+        early tag == 0
+        early tag >= 2 => self.bump(tag)
+        const range = token.trim(value)
+        early self.hosts > 0 || !token.host(&value[range.start..range.end], false) => self.mark(code.Fault.host.raw())
+        self.hosts += 1
+    }
+}
+
+fn check(plan: Plan, length: u64) -> u8 {
+    early !token.word(plan.method) => code.Fault.method.raw()
+    early !token.target(plan.target) => code.Fault.target.raw()
+    const valid = plan.mode == code.Body.none.raw() || plan.mode == code.Body.fixed.raw() || plan.mode == code.Body.chunk.raw()
+    early !valid => code.Fault.state.raw()
+    early plan.mode == code.Body.none.raw() && length != 0 => code.Fault.length.raw()
+    early plan.host.len() > 0 && !token.host(plan.host, false) => code.Fault.host.raw()
+    let count = Count { hosts: token.one(plan.host.len() > 0), lengths: 0, modes: 0, fault: code.Fault.none.raw() }
+    for index in 0..plan.headers.spans.len() {
+        count.inspect(plan.headers.data, plan.headers.spans[index])
+        early count.fault != code.Fault.none.raw() => count.fault
+    }
+    early count.hosts != 1 => code.Fault.host.raw()
+    early count.lengths > 0 && count.modes > 0 => code.Fault.conflict.raw()
+    early count.lengths > 0 => code.Fault.length.raw()
+    early count.modes > 0 => code.Fault.coding.raw()
+    code.Fault.none.raw()
+}
+
+pub fn head(plan: Plan, length: u64, output: &var [u8]) -> Outcome {
+    const fault = check(plan, length)
+    early fault != code.Fault.none.raw() => fail(fault)
+    const space: [u8; 1] = [code.Mark.space.raw()]
+    const version: [u8; 9] = [32, 72, 84, 84, 80, 47, 49, 46, 49]
+    const host: [u8; 4] = [72, 111, 115, 116]
+    let writer = Writer { at: 0 }
+    early !writer.emit(plan.method, output) => fail(code.Fault.short.raw())
+    early !writer.emit(&space, output) => fail(code.Fault.short.raw())
+    early !writer.emit(plan.target, output) => fail(code.Fault.short.raw())
+    early !writer.emit(&version, output) => fail(code.Fault.short.raw())
+    early !writer.end(output) => fail(code.Fault.short.raw())
+    early plan.host.len() > 0 && !writer.pair(&host, plan.host, output) => fail(code.Fault.short.raw())
+    for index in 0..plan.headers.spans.len() {
+        const span = plan.headers.spans[index]
+        const name = &plan.headers.data[span.start..span.end]
+        const value = &plan.headers.data[span.value..span.stop]
+        early !writer.pair(name, value, output) => fail(code.Fault.short.raw())
+    }
+    early !writer.framing(plan.mode, length, output) => fail(code.Fault.short.raw())
+    early !writer.end(output) => fail(code.Fault.short.raw())
+    Outcome { written: writer.at, fault: code.Fault.none.raw(), valid: true }
+}
+
+pub fn chunk(data: &[u8], output: &var [u8]) -> Outcome {
+    early data.len() == 0 => Outcome { written: 0, fault: code.Fault.none.raw(), valid: true }
+    let raw: [u8; 16] = [0; 16]
+    const width = switch token.size(data.len(), &var raw) {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early width == 0 => fail(code.Fault.short.raw())
+    let writer = Writer { at: 0 }
+    early !writer.emit(&raw[..width], output) => fail(code.Fault.short.raw())
+    early !writer.end(output) => fail(code.Fault.short.raw())
+    early !writer.emit(data, output) => fail(code.Fault.short.raw())
+    early !writer.end(output) => fail(code.Fault.short.raw())
+    Outcome { written: writer.at, fault: code.Fault.none.raw(), valid: true }
+}
+
+pub fn finish(extra: code.Table, output: &var [u8]) -> Outcome {
+    for index in 0..extra.spans.len() {
+        const span = extra.spans[index]
+        early !bounds(extra.data, span) => fail(code.Fault.header.raw())
+        const name = &extra.data[span.start..span.end]
+        const value = &extra.data[span.value..span.stop]
+        early !token.word(name) || !token.clean(value) => fail(code.Fault.header.raw())
+        early token.framed(name) != 0 => fail(code.Fault.conflict.raw())
+    }
+    const end: [u8; 3] = [code.Mark.zero.raw(), code.Mark.feed.raw(), code.Mark.line.raw()]
+    let writer = Writer { at: 0 }
+    early !writer.emit(&end, output) => fail(code.Fault.short.raw())
+    for index in 0..extra.spans.len() {
+        const span = extra.spans[index]
+        const name = &extra.data[span.start..span.end]
+        const value = &extra.data[span.value..span.stop]
+        early !writer.pair(name, value, output) => fail(code.Fault.short.raw())
+    }
+    early !writer.end(output) => fail(code.Fault.short.raw())
+    Outcome { written: writer.at, fault: code.Fault.none.raw(), valid: true }
+}
+
+Sender : Self {
+    pub fn open(plan: Plan, length: u64) -> Sender {
+        let store = List.filled(limit, zero)
+        const built = head(plan, length, &var store[..limit])
+        early !built.valid => Sender {
+            head: store,
+            cursor: Cursor { used: 0, sent: 0, mode: plan.mode, stage: code.Stage.failed.raw(), fault: built.fault },
+            left: 0,
+        }
+        Sender {
+            head: store,
+            cursor: Cursor { used: built.written, sent: 0, mode: plan.mode, stage: code.Stage.head.raw(), fault: code.Fault.none.raw() },
+            left: length,
+        }
+    }
+    pub fn stage(self: &Self) -> u8 {
+        self.cursor.stage
+    }
+    pub fn fault(self: &Self) -> u8 {
+        self.cursor.fault
+    }
+    fn abort(self: &var Self, fault: u8) -> Progress {
+        self.cursor.stage = code.Stage.failed.raw()
+        self.cursor.fault = fault
+        Progress { consumed: 0, written: 0, stage: self.cursor.stage, fault: self.cursor.fault }
+    }
+    pub fn pull(self: &var Self, output: &var [u8]) -> Progress {
+        early self.cursor.stage != code.Stage.head.raw() => Progress { consumed: 0, written: 0, stage: self.cursor.stage, fault: self.cursor.fault }
+        const room = self.cursor.used - self.cursor.sent
+        const take = token.clip(room, output.len(), room.into<u64>())
+        alert.copy(&self.head[self.cursor.sent..self.cursor.sent + take], &var output[..take])
+        self.cursor.sent += take
+        early self.cursor.sent < self.cursor.used => Progress { consumed: 0, written: take, stage: self.cursor.stage, fault: code.Fault.none.raw() }
+        const empty = self.cursor.mode == code.Body.none.raw() || (self.cursor.mode == code.Body.fixed.raw() && self.left == 0)
+        self.cursor.stage = token.pick(empty, code.Stage.done.raw(), code.Stage.body.raw())
+        Progress { consumed: 0, written: take, stage: self.cursor.stage, fault: code.Fault.none.raw() }
+    }
+    fn fixed(self: &var Self, data: &[u8], output: &var [u8]) -> Progress {
+        early data.len().into<u64>() > self.left => self.abort(code.Fault.length.raw())
+        const take = token.clip(data.len(), output.len(), self.left)
+        alert.copy(&data[..take], &var output[..take])
+        self.left -= take.into<u64>()
+        self.cursor.stage = token.pick(self.left == 0, code.Stage.done.raw(), code.Stage.body.raw())
+        Progress { consumed: take, written: take, stage: self.cursor.stage, fault: code.Fault.none.raw() }
+    }
+    pub fn push(self: &var Self, data: &[u8], output: &var [u8]) -> Progress {
+        early self.cursor.stage != code.Stage.body.raw() => Progress { consumed: 0, written: 0, stage: self.cursor.stage, fault: code.Fault.state.raw() }
+        early self.cursor.mode == code.Body.fixed.raw() => self.fixed(data, output)
+        const made = chunk(data, output)
+        early !made.valid => Progress { consumed: 0, written: 0, stage: self.cursor.stage, fault: made.fault }
+        Progress { consumed: data.len(), written: made.written, stage: self.cursor.stage, fault: code.Fault.none.raw() }
+    }
+    pub fn close(self: &var Self, extra: code.Table, output: &var [u8]) -> Progress {
+        early self.cursor.stage == code.Stage.done.raw() => Progress { consumed: 0, written: 0, stage: self.cursor.stage, fault: code.Fault.none.raw() }
+        early self.cursor.stage != code.Stage.body.raw() => self.abort(code.Fault.state.raw())
+        early self.cursor.mode == code.Body.fixed.raw() => self.abort(code.Fault.short.raw())
+        const done = finish(extra, output)
+        early !done.valid => Progress { consumed: 0, written: 0, stage: self.cursor.stage, fault: done.fault }
+        self.cursor.stage = code.Stage.done.raw()
+        Progress { consumed: 0, written: done.written, stage: self.cursor.stage, fault: code.Fault.none.raw() }
+    }
+}
