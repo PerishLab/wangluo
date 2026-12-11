@@ -65,3 +65,18 @@
 | `secure.state` | 握手事件掩码、外部策略视图（`host` / `protocol` / `roots` / `now`）与 `wangluo.trust` 裁决到 TLS Alert 的确定性映射 |
 | `secure.engine` | 与记录层解耦的纯握手状态机与流量密钥提供者（独立吐出 `Early` / `Handshake` / `Application` 流量秘密、`exporter_master_secret` 与 QUIC 密钥材料） |
 | `secure.client` | 端到端 Sans-I/O TLS 1.3 记录层客户端（兼容中间 `CCS`、合并握手记录拆帧、双向 `KeyUpdate`、优雅 `close_notify` 及终态错误锁死与擦除） |
+
+### `wire/`（N4 HTTP/1.1 Sans-I/O 成帧、防走私与 SSE 增量解析）
+
+以纯内存确定性 `Pull / Push` 切片游标交付 HTTP/1.1 客户端请求序列化、RFC 9112 防请求走私响应定界、Keep-Alive 连接复用裁决以及 WHATWG Server-Sent Events（`text/event-stream`）增量事件帧读取器，不含任何宿主套接字或时钟副作用。
+
+| 模块 | 契约 |
+| --- | --- |
+| `wire.code` | HTTP/1.1 与 SSE 协议标记、版本、消息体定界模式、状态机阶段、事件掩码、拒绝码及零拷贝首部跨度表 `Table` |
+| `wire.token` | RFC 9110 `tchar` 词法、请求目标（`origin-form` / `authority-form` / `*`）与 `Host` 权威段校验、防 CRLF/NUL 注入校验及无前导零防溢出十进制/十六进制编解码 |
+| `wire.request` | HTTP/1.1 请求首部序列化器与 `Pull / Push` 切片游标 `Sender`（强制单一合法 `Host`、阻断首部 CR/LF/NUL 注入，支持无体、定长 `Content-Length` 与 `Transfer-Encoding: chunked` 流式写出及 trailer） |
+| `wire.guard` | RFC 9112 §6 响应定界与防走私裁决（`TE + CL` 共存即刻 fail-closed 拒绝、多值/带符号/前导零/溢出 `CL` 拒绝、非末位/重复/未知 `TE` 拒绝、`HEAD`/`1xx`/`204`/`304` 零长体与 Keep-Alive 可复用判定） |
+| `wire.header` | 任意字节分片边界下的增量响应状态行与首部块解析器（有界最大 16 KiB / 64 行，拒绝 `obs-fold`、冒号前空白、裸 CR/LF 与 NUL，支持零重分配复用） |
+| `wire.chunk` | RFC 9112 §7.1 增量 `chunked` 解码器（防溢出十六进制块长、合规跳过 `;chunk-ext` 并拒裸 CR/LF、精确消费块尾 CRLF 与有界 trailer，保留粘包后续响应字节） |
+| `wire.client` | 端到端 Sans-I/O HTTP/1.1 响应客户端状态机（跳过有界 `1xx` 中间响应、流式交付定长/分块/EOF 消息体、仅在完整读尽且协议允许保活时返回 `reuse = true` 并支持同连接连续复用） |
+| `wire.event` | WHATWG SSE（`text/event-stream`）增量读取器（跨分片 UTF-8 BOM 跳过、完整处理 `CRLF`/`LF`/独立 `CR` 且跨片 `\r`\|`\n` 零双触发、注释忽略、单前导空格剥离、多行 `data:` 拼接、跨事件持久 `last_event_id`、`retry` 与 `[DONE]` 判定） |

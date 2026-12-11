@@ -1,0 +1,240 @@
+import wangluo.name.text
+import wangluo.wire.code
+
+const ceiling: u64 = 18446744073709551615
+const base: u64 = 10
+const radix: u64 = 16
+const port: u64 = 65535
+const high: u8 = 90
+const cap: u8 = 122
+
+view Peer {
+    data: &[u8]
+    need: bool
+}
+
+Peer : Copy {}
+
+pub fn clip(first: usize, second: usize, cap: u64) -> usize {
+    early first <= second && first.into<u64>() <= cap => first
+    early second < first && second.into<u64>() <= cap => second
+    cap.as<usize>()
+}
+
+pub fn pick(flag: bool, yes: u8, no: u8) -> u8 {
+    early flag => yes
+    no
+}
+
+pub fn one(flag: bool) -> usize {
+    early flag => 1
+    0
+}
+
+pub fn has(flags: u8, bit: u8) -> bool {
+    (flags & bit) != 0
+}
+
+pub fn class(byte: u8) -> u8 {
+    early byte == code.Mark.space.raw() || byte == code.Mark.pad.raw() => 1
+    early byte >= code.Mark.zero.raw() && byte <= code.Mark.nine.raw() => 2
+    early byte >= code.Mark.upper.raw() && byte <= high => 3
+    early byte >= code.Mark.lower.raw() && byte <= cap => 3
+    0
+}
+
+pub fn hex(byte: u8) -> u8 {
+    early class(byte) == 2 => byte - code.Mark.zero.raw()
+    const low = text.fold(byte)
+    const ten: u8 = 10
+    const end: u8 = 102
+    early low >= code.Mark.lower.raw() && low <= end => low - code.Mark.lower.raw() + ten
+    255
+}
+
+pub fn token(byte: u8) -> bool {
+    const kind = class(byte)
+    early kind == 2 || kind == 3 => true
+    early byte == code.Mark.bang.raw() => true
+    early byte >= code.Mark.hash.raw() && byte <= code.Mark.quote.raw() => true
+    early byte == code.Mark.star.raw() || byte == code.Mark.plus.raw() => true
+    early byte == code.Mark.dash.raw() || byte == code.Mark.dot.raw() => true
+    early byte >= code.Mark.roof.raw() && byte <= code.Mark.grave.raw() => true
+    byte == code.Mark.pipe.raw() || byte == code.Mark.wave.raw()
+}
+
+pub fn word(bytes: &[u8]) -> bool {
+    early bytes.len() == 0 => false
+    for index in 0..bytes.len() {
+        early !token(bytes[index]) => false
+    }
+    true
+}
+
+pub fn clean(bytes: &[u8]) -> bool {
+    for index in 0..bytes.len() {
+        const byte = bytes[index]
+        early byte == code.Mark.null.raw() || byte == code.Mark.line.raw() || byte == code.Mark.feed.raw() => false
+        early byte == code.Mark.drop.raw() => false
+        early byte < code.Mark.space.raw() && byte != code.Mark.pad.raw() => false
+    }
+    true
+}
+
+pub fn ended(bytes: &[u8]) -> bool {
+    early bytes.len() < 2 => false
+    early bytes[bytes.len() - 2] != code.Mark.feed.raw() => false
+    for index in 0..bytes.len() - 2 {
+        early bytes[index] == code.Mark.feed.raw() => false
+    }
+    true
+}
+
+pub fn locate(bytes: &[u8], mark: u8) -> Option<usize> {
+    for index in 0..bytes.len() {
+        early bytes[index] == mark => Option.some(index)
+    }
+    Option.none
+}
+
+pub fn trim(bytes: &[u8]) -> code.Range {
+    let start: usize = 0
+    loop {
+        early start >= bytes.len() || class(bytes[start]) != 1 => break
+        start += 1
+    }
+    let end = bytes.len()
+    loop {
+        early end <= start || class(bytes[end - 1]) != 1 => break
+        end -= 1
+    }
+    code.Range { start, end }
+}
+
+pub fn parse(bytes: &[u8], strict: bool) -> Option<u64> {
+    early bytes.len() == 0 => Option.none
+    early strict && bytes.len() > 1 && bytes[0] == code.Mark.zero.raw() => Option.none
+    let total: u64 = 0
+    for index in 0..bytes.len() {
+        const byte = bytes[index]
+        early class(byte) != 2 => Option.none
+        const add = (byte - code.Mark.zero.raw()).into<u64>()
+        early total > (ceiling - add) / base => Option.none
+        total = total * base + add
+    }
+    Option.some(total)
+}
+
+fn check(bytes: &[u8]) -> bool {
+    const parsed = switch parse(bytes, true) {
+        Option.some(found) => found
+        Option.none => port + 1
+    }
+    parsed >= 1 && parsed <= port
+}
+
+fn plain(byte: u8) -> bool {
+    const kind = class(byte)
+    early kind == 2 || kind == 3 => true
+    byte == code.Mark.dash.raw() || byte == code.Mark.dot.raw()
+}
+
+fn scan(bytes: &[u8], start: usize, mark: u8) -> usize {
+    for index in start..bytes.len() {
+        early bytes[index] == mark => index
+    }
+    bytes.len()
+}
+
+Peer : Self {
+    fn bracket(self: Self) -> bool {
+        const close = scan(self.data, 1, code.Mark.close.raw())
+        early close <= 1 || close >= self.data.len() => false
+        for index in 1..close {
+            const byte = self.data[index]
+            early hex(byte) == 255 && byte != code.Mark.colon.raw() && byte != code.Mark.dot.raw() => false
+        }
+        early close + 1 == self.data.len() => !self.need
+        early self.data[close + 1] != code.Mark.colon.raw() => false
+        check(&self.data[close + 2..])
+    }
+    fn named(self: Self) -> bool {
+        const split = scan(self.data, 0, code.Mark.colon.raw())
+        early split == 0 => false
+        for index in 0..split {
+            early !plain(self.data[index]) => false
+        }
+        early split == self.data.len() => !self.need
+        check(&self.data[split + 1..])
+    }
+}
+
+pub fn host(bytes: &[u8], need: bool) -> bool {
+    early bytes.len() == 0 => false
+    const peer = Peer { data: bytes, need }
+    early bytes[0] == code.Mark.open.raw() => peer.bracket()
+    peer.named()
+}
+
+pub fn target(bytes: &[u8]) -> bool {
+    early bytes.len() == 0 => false
+    early bytes.len() == 1 && bytes[0] == code.Mark.star.raw() => true
+    early bytes[0] != code.Mark.slash.raw() => host(bytes, true)
+    for index in 0..bytes.len() {
+        const byte = bytes[index]
+        early byte < code.Mark.bang.raw() || byte > code.Mark.wave.raw() || byte == code.Mark.hash.raw() => false
+    }
+    true
+}
+
+pub fn number(value: u64, output: &var [u8]) -> Option<usize> {
+    let temp: [u8; 20] = [0; 20]
+    let count: usize = 0
+    let left = value
+    loop {
+        const rest = (left % base).as<u8>()
+        temp[count] = code.Mark.zero.raw() + rest
+        count += 1
+        left = left / base
+        early left == 0 => break
+    }
+    early output.len() < count => Option.none
+    for index in 0..count {
+        output[index] = temp[count - 1 - index]
+    }
+    Option.some(count)
+}
+
+fn letter(rest: u8) -> u8 {
+    const ten: u8 = 10
+    early rest < ten => code.Mark.zero.raw() + rest
+    code.Mark.lower.raw() + rest - ten
+}
+
+pub fn size(value: usize, output: &var [u8]) -> Option<usize> {
+    let temp: [u8; 16] = [0; 16]
+    let count: usize = 0
+    let left = value.into<u64>()
+    loop {
+        const rest = (left % radix).as<u8>()
+        temp[count] = letter(rest)
+        count += 1
+        left = left / radix
+        early left == 0 => break
+    }
+    early output.len() < count => Option.none
+    for index in 0..count {
+        output[index] = temp[count - 1 - index]
+    }
+    Option.some(count)
+}
+
+pub fn framed(name: &[u8]) -> u8 {
+    const host: [u8; 4] = [104, 111, 115, 116]
+    const length: [u8; 14] = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]
+    const coding: [u8; 17] = [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103]
+    early text.equal(name, &host) => 1
+    early text.equal(name, &length) => 2
+    early text.equal(name, &coding) => 3
+    0
+}
