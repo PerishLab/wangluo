@@ -1,0 +1,111 @@
+import wangluo.object.mark
+
+const width: usize = 16
+const base: u8 = 10
+
+enum Scale: u16 {
+    ratio = 100
+    floor = 1970
+    top = 9999
+    cycle = 400
+    quarter = 4
+}
+
+struct Cursor {
+    at: usize
+}
+
+Cursor : Self {
+    fn put(self: &var Self, byte: u8, output: &var [u8]) {
+        output[self.at] = byte
+        self.at += 1
+    }
+    fn pair(self: &var Self, value: u8, output: &var [u8]) {
+        self.put(mark.Byte.zero.raw() + value / base, output)
+        self.put(mark.Byte.zero.raw() + value % base, output)
+    }
+    fn read(self: &var Self, raw: &[u8]) -> Option<u8> {
+        const first = digit(raw[self.at])?
+        self.at += 1
+        const second = digit(raw[self.at])?
+        self.at += 1
+        Option.some(first * base + second)
+    }
+    fn expect(self: &var Self, raw: &[u8], want: u8) -> bool {
+        const byte = raw[self.at]
+        self.at += 1
+        byte == want
+    }
+}
+
+fn leap(year: u16) -> bool {
+    early year % Scale.cycle.raw() == 0 => true
+    early year % Scale.ratio.raw() == 0 => false
+    year % Scale.quarter.raw() == 0
+}
+
+fn days(year: u16, month: u8) -> u8 {
+    const table: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    const peak: u8 = 29
+    early month == 2 && leap(year) => peak
+    table[month.as<usize>() - 1]
+}
+
+pub fn check(value: mark.Stamp) -> bool {
+    early value.year < Scale.floor.raw() || value.year > Scale.top.raw() => false
+    early value.month < 1 || value.month > 12 => false
+    early value.day < 1 || value.day > days(value.year, value.month) => false
+    early value.hour > 23 || value.minute > 59 || value.unit > 59 => false
+    true
+}
+
+pub fn format(value: mark.Stamp, output: &var [u8]) -> Option<usize> {
+    early !check(value) || output.len() < width => Option.none
+    let cursor = Cursor { at: 0 }
+    cursor.pair((value.year / Scale.ratio.raw()).as<u8>(), output)
+    cursor.pair((value.year % Scale.ratio.raw()).as<u8>(), output)
+    cursor.pair(value.month, output)
+    cursor.pair(value.day, output)
+    cursor.put(mark.Byte.time.raw(), output)
+    cursor.pair(value.hour, output)
+    cursor.pair(value.minute, output)
+    cursor.pair(value.unit, output)
+    cursor.put(mark.Byte.tail.raw(), output)
+    Option.some(width)
+}
+
+fn digit(byte: u8) -> Option<u8> {
+    early byte < mark.Byte.zero.raw() || byte > mark.Byte.nine.raw() => Option.none
+    Option.some(byte - mark.Byte.zero.raw())
+}
+
+pub fn parse(raw: &[u8]) -> Option<mark.Stamp> {
+    early raw.len() != width => Option.none
+    let cursor = Cursor { at: 0 }
+    const high = cursor.read(raw)?.into<u16>()
+    const low = cursor.read(raw)?.into<u16>()
+    const month = cursor.read(raw)?
+    const day = cursor.read(raw)?
+    early !cursor.expect(raw, mark.Byte.time.raw()) => Option.none
+    const hour = cursor.read(raw)?
+    const minute = cursor.read(raw)?
+    const unit = cursor.read(raw)?
+    early !cursor.expect(raw, mark.Byte.tail.raw()) => Option.none
+    const value = mark.Stamp {
+        year: high * Scale.ratio.raw() + low,
+        month,
+        day,
+        hour,
+        minute,
+        unit,
+    }
+    early !check(value) => Option.none
+    Option.some(value)
+}
+
+pub fn valid(raw: &[u8]) -> bool {
+    switch parse(raw) {
+        Option.some(found) => check(found)
+        Option.none => false
+    }
+}

@@ -80,3 +80,19 @@
 | `wire.chunk` | RFC 9112 §7.1 增量 `chunked` 解码器（防溢出十六进制块长、合规跳过 `;chunk-ext` 并拒裸 CR/LF、精确消费块尾 CRLF 与有界 trailer，保留粘包后续响应字节） |
 | `wire.client` | 端到端 Sans-I/O HTTP/1.1 响应客户端状态机（跳过有界 `1xx` 中间响应、流式交付定长/分块/EOF 消息体、仅在完整读尽且协议允许保活时返回 `reuse = true` 并支持同连接连续复用） |
 | `wire.event` | WHATWG SSE（`text/event-stream`）增量读取器（跨分片 UTF-8 BOM 跳过、完整处理 `CRLF`/`LF`/独立 `CR` 且跨片 `\r`\|`\n` 零双触发、注释忽略、单前导空格剥离、多行 `data:` 拼接、跨事件持久 `last_event_id`、`retry` 与 `[DONE]` 判定） |
+
+### `object/`（N5 AWS S3 / R2 SigV4 签名与 Create-Only CAS 状态机）
+
+以纯内存确定性计算交付兼容 AWS S3 与 Cloudflare R2 的 AWS SigV4 逐字符规范化与四级 HMAC-SHA256 签名引擎、`GET` / `HEAD` 与强制绑定 `If-None-Match: *` 的 Create-Only `PUT` Sans-I/O 请求编码及响应分类状态机（全程消费 `perish/enigma`、`perish/wenzi` 与 `wangluo.wire`，零宿主时钟读取，物理禁止 `UNSIGNED-PAYLOAD` 旁路）。
+
+| 模块 | 契约 |
+| --- | --- |
+| `object.mark` | 寻址风格（路径风格 / 虚拟主机风格）、原子操作（`read`/`head`/`create`）、响应分类（`good`/`missing`/`exists`/`denied`/`retry`/`other`/`fault`）、错误码、UTC 时间戳 `Stamp` 及凭证/目标视图 |
+| `object.stamp` | 严格 `YYYYMMDDTHHMMSSZ` 格式化、解析与真实闰年日历校验（零宿主时钟隐式读取） |
+| `object.encode` | RFC 3986 URI 规范化编码（保留 `A-Z a-z 0-9 - _ . ~` 与可选 `/` 分隔符，其余转大写 `%XX`）、空路径 `/` 规范化、64 位小写十六进制校验与字典序比较 |
+| `object.canonical` | `CanonicalQueryString`（按编码后名/值升序排列，空值带 `=`）、`CanonicalHeaders`（头名小写、首尾与连续空白折叠、同名逗号合并）与 `CanonicalRequest` 组装（拒止非 64 位小写十六进制摘要） |
+| `object.scope` | 四级 HMAC-SHA256 签名密钥派生（`AWS4` + secret -> `kDate` -> `kRegion` -> `kService` -> `kSigning` 且即时擦除中间密钥）、真实载荷 `SHA-256` 摘要及 `StringToSign`/`Authorization` 组装 |
+| `object.signer` | 端到端 AWS SigV4 签名引擎与 `Proof`（强制注入 `host`、`x-amz-content-sha256`、`x-amz-date` 与可选 `x-amz-security-token`，阻断调用方覆盖保留头与 `UNSIGNED-PAYLOAD`） |
+| `object.order` | S3 / R2 路径风格与虚拟主机风格 `Route` 寻址，以及串联 `wangluo.wire.request` 的 `GET` / `HEAD` / Create-Only `PUT`（强制注入并签入 `If-None-Match: *` 与 `Content-Length`）请求构建器 |
+| `object.response` | 响应确定性分类（`200/201/204/206` 成功、`404` 缺失、`409/412` CAS 冲突、`401/403` 鉴权拒绝、`429/5xx` 限流/瞬态错误、畸形帧拒绝）及 `ETag` / `Content-Length` 提取 |
+| `object.session` | 串联 `wangluo.wire` 的端到端 Sans-I/O S3 / R2 会话状态机（`HEAD` 带 `Content-Length` 零阻塞收束、Create-Only `PUT` 定长流式写出、分片响应解析与 Keep-Alive 连接复用） |

@@ -1,0 +1,90 @@
+import wangluo.object.mark
+import wangluo.wire.{client, code, token}
+
+enum Status: u16 {
+    good = 200
+    created = 201
+    empty = 204
+    part = 206
+    denied = 401
+    reject = 403
+    missing = 404
+    conflict = 409
+    exists = 412
+    limit = 429
+    floor = 500
+    top = 599
+}
+
+pub struct Meta {
+    pub status: u16
+    pub class: u8
+    pub length: u64
+    pub sized: bool
+    pub reuse: bool
+    pub fault: u8
+}
+
+Meta : Copy {}
+
+fn good(status: u16) -> bool {
+    const low = status == Status.good.raw() || status == Status.created.raw()
+    const high = status == Status.empty.raw() || status == Status.part.raw()
+    low || high
+}
+
+fn denied(status: u16) -> bool {
+    status == Status.denied.raw() || status == Status.reject.raw()
+}
+
+fn conflict(status: u16) -> bool {
+    status == Status.exists.raw() || status == Status.conflict.raw()
+}
+
+fn retry(status: u16) -> bool {
+    const server = status >= Status.floor.raw() && status <= Status.top.raw()
+    status == Status.limit.raw() || server
+}
+
+pub fn classify(status: u16) -> u8 {
+    early good(status) => mark.Class.good.raw()
+    early status == Status.missing.raw() => mark.Class.missing.raw()
+    early conflict(status) => mark.Class.exists.raw()
+    early denied(status) => mark.Class.denied.raw()
+    early retry(status) => mark.Class.retry.raw()
+    mark.Class.other.raw()
+}
+
+pub fn tag(node: &client.Client, output: &var [u8]) -> Option<usize> {
+    const key: [u8; 4] = [101, 116, 97, 103]
+    node.find(&key, output)
+}
+
+fn build(status: u16, length: u64, sized: bool, reuse: bool) -> Meta {
+    Meta { status, class: classify(status), length, sized, reuse, fault: mark.Fault.none.raw() }
+}
+
+pub fn inspect(node: &client.Client) -> Meta {
+    early node.stage() == code.Stage.failed.raw() => Meta {
+        status: 0,
+        class: mark.Class.fault.raw(),
+        length: 0,
+        sized: false,
+        reuse: false,
+        fault: mark.Fault.wire.raw(),
+    }
+    const key: [u8; 14] = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]
+    let raw: [u8; 32] = [0; 32]
+    const status = node.status().status
+    const reuse = node.keep()
+    const width = switch node.find(&key, &var raw) {
+        Option.some(found) => found
+        Option.none => 0
+    }
+    early width == 0 => build(status, 0, false, reuse)
+    const range = token.trim(&raw[..width])
+    switch token.parse(&raw[range.start..range.end], true) {
+        Option.some(found) => build(status, found, true, reuse)
+        Option.none => build(status, 0, false, reuse)
+    }
+}

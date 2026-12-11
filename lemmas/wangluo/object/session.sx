@@ -1,0 +1,185 @@
+import wangluo.object.{mark, order, response}
+import wangluo.secure.alert
+import wangluo.wire.{client, code, request, token}
+
+const limit: usize = 16384
+const zero: u8 = 0
+
+pub struct Step {
+    pub consumed: usize
+    pub written: usize
+    pub stage: u8
+    pub class: u8
+    pub fault: u8
+    pub event: u8
+}
+
+Step : Copy {}
+
+struct Send {
+    used: usize
+    sent: usize
+    stage: u8
+    mode: u8
+}
+
+struct State {
+    stage: u8
+    action: u8
+    fault: u8
+}
+
+pub struct Session {
+    head: List<u8>
+    reader: client.Client
+    send: Send
+    left: u64
+    state: State
+}
+
+fn arm(head: bool, reader: &var client.Client) -> bool {
+    reader.begin(head)
+}
+
+fn intake(input: &[u8], output: &var [u8], reader: &var client.Client) -> client.Step {
+    reader.feed(input, output)
+}
+
+fn shut(reader: &var client.Client) -> client.Step {
+    reader.close()
+}
+
+fn lookup(name: &[u8], output: &var [u8], reader: &client.Client) -> Option<usize> {
+    reader.find(name, output)
+}
+
+Session : Self {
+    pub fn create() -> Session {
+        Session {
+            head: List.filled(limit, zero),
+            reader: client.Client.create(),
+            send: Send { used: 0, sent: 0, stage: code.Stage.idle.raw(), mode: code.Body.none.raw() },
+            left: 0,
+            state: State { stage: code.Stage.idle.raw(), action: mark.Action.read.raw(), fault: mark.Fault.none.raw() },
+        }
+    }
+    fn fail(self: &var Self, fault: u8) -> bool {
+        self.state.stage = code.Stage.failed.raw()
+        self.state.fault = fault
+        self.send.stage = code.Stage.failed.raw()
+        false
+    }
+    pub fn begin(self: &var Self, grant: mark.Credential, plan: order.Order) -> bool {
+        const idle = self.state.stage == code.Stage.idle.raw()
+        const ready = self.state.stage == code.Stage.done.raw() && self.reader.keep()
+        early !idle && !ready => self.fail(mark.Fault.state.raw())
+        const built = plan.head(grant, &var self.head[..limit])
+        early !built.valid => self.fail(built.fault)
+        const head = plan.action == mark.Action.head.raw()
+        early !arm(head, &var self.reader) => self.fail(mark.Fault.state.raw())
+        self.send.used = built.written
+        self.send.sent = 0
+        self.send.stage = code.Stage.head.raw()
+        self.send.mode = token.pick(plan.action == mark.Action.create.raw(), code.Body.fixed.raw(), code.Body.none.raw())
+        self.left = plan.body.len().into<u64>()
+        self.state.stage = code.Stage.head.raw()
+        self.state.action = plan.action
+        self.state.fault = mark.Fault.none.raw()
+        true
+    }
+    pub fn pull(self: &var Self, output: &var [u8]) -> request.Progress {
+        early self.send.stage != code.Stage.head.raw() => request.Progress { consumed: 0, written: 0, stage: self.send.stage, fault: code.Fault.none.raw() }
+        const room = self.send.used - self.send.sent
+        const take = token.clip(room, output.len(), room.into<u64>())
+        alert.copy(&self.head[self.send.sent..self.send.sent + take], &var output[..take])
+        self.send.sent += take
+        early self.send.sent < self.send.used => request.Progress { consumed: 0, written: take, stage: self.send.stage, fault: code.Fault.none.raw() }
+        const empty = self.send.mode == code.Body.none.raw() || self.left == 0
+        self.send.stage = token.pick(empty, code.Stage.done.raw(), code.Stage.body.raw())
+        request.Progress { consumed: 0, written: take, stage: self.send.stage, fault: code.Fault.none.raw() }
+    }
+    fn abort(self: &var Self, fault: u8) -> request.Progress {
+        self.send.stage = code.Stage.failed.raw()
+        request.Progress { consumed: 0, written: 0, stage: self.send.stage, fault }
+    }
+    pub fn push(self: &var Self, body: &[u8], output: &var [u8]) -> request.Progress {
+        early self.send.stage != code.Stage.body.raw() => request.Progress { consumed: 0, written: 0, stage: self.send.stage, fault: code.Fault.state.raw() }
+        early body.len().into<u64>() > self.left => self.abort(code.Fault.length.raw())
+        const take = token.clip(body.len(), output.len(), self.left)
+        alert.copy(&body[..take], &var output[..take])
+        self.left -= take.into<u64>()
+        self.send.stage = token.pick(self.left == 0, code.Stage.done.raw(), code.Stage.body.raw())
+        request.Progress { consumed: take, written: take, stage: self.send.stage, fault: code.Fault.none.raw() }
+    }
+    pub fn sent(self: &Self) -> bool {
+        self.send.stage == code.Stage.done.raw()
+    }
+    fn failed(self: &var Self, step: client.Step) -> Step {
+        self.state.stage = code.Stage.failed.raw()
+        self.state.fault = mark.Fault.wire.raw()
+        Step {
+            consumed: step.consumed,
+            written: step.written,
+            stage: code.Stage.failed.raw(),
+            class: mark.Class.fault.raw(),
+            fault: mark.Fault.wire.raw(),
+            event: step.event,
+        }
+    }
+    fn label(self: &Self, ready: bool) -> u8 {
+        early ready => response.classify(self.reader.status().status)
+        mark.Class.other.raw()
+    }
+    fn finish(self: &var Self, step: client.Step) -> Step {
+        early step.stage == code.Stage.failed.raw() => self.failed(step)
+        self.state.stage = step.stage
+        const ready = step.stage == code.Stage.body.raw() || step.stage == code.Stage.done.raw()
+        const class = self.label(ready)
+        Step {
+            consumed: step.consumed,
+            written: step.written,
+            stage: step.stage,
+            class,
+            fault: mark.Fault.none.raw(),
+            event: step.event,
+        }
+    }
+    pub fn feed(self: &var Self, input: &[u8], output: &var [u8]) -> Step {
+        const active = self.state.stage == code.Stage.head.raw() || self.state.stage == code.Stage.body.raw()
+        early !active => Step {
+            consumed: 0,
+            written: 0,
+            stage: self.state.stage,
+            class: mark.Class.fault.raw(),
+            fault: mark.Fault.state.raw(),
+            event: code.Event.none.raw(),
+        }
+        const step = intake(input, output, &var self.reader)
+        self.finish(step)
+    }
+    pub fn close(self: &var Self) -> Step {
+        const step = shut(&var self.reader)
+        self.finish(step)
+    }
+    pub fn meta(self: &Self) -> response.Meta {
+        response.inspect(&self.reader)
+    }
+    pub fn tag(self: &Self, output: &var [u8]) -> Option<usize> {
+        response.tag(&self.reader, output)
+    }
+    pub fn header(self: &Self, name: &[u8], output: &var [u8]) -> Option<usize> {
+        lookup(name, output, &self.reader)
+    }
+    pub fn keep(self: &Self) -> bool {
+        self.reader.keep()
+    }
+    pub fn stage(self: &Self) -> u8 {
+        self.state.stage
+    }
+    pub fn fault(self: &Self) -> u8 {
+        self.state.fault
+    }
+    pub fn wire(self: &Self) -> u8 {
+        self.reader.fault()
+    }
+}

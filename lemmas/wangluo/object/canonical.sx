@@ -1,0 +1,245 @@
+import wangluo.name.text
+import wangluo.object.{encode, mark, scope}
+import wangluo.secure.alert
+import wangluo.wire.{code, token}
+
+pub const max: usize = 64
+const arena: usize = 16384
+const zero: u8 = 0
+
+pub struct Header {
+    pub canonical: usize
+    pub signed: usize
+    pub fault: u8
+    pub valid: bool
+}
+
+Header : Copy {}
+
+pub view Set {
+    pub table: code.Table
+}
+
+Set : Copy {}
+
+pub view Parts {
+    pub method: &[u8]
+    pub resource: &[u8]
+    pub query: &[u8]
+    pub headers: &[u8]
+    pub signed: &[u8]
+    pub digest: &[u8]
+}
+
+Parts : Copy {}
+
+struct Writer {
+    at: usize
+    gap: bool
+}
+
+fn bad(fault: u8) -> Header {
+    Header { canonical: 0, signed: 0, fault, valid: false }
+}
+
+Writer : Self {
+    fn put(self: &var Self, byte: u8, output: &var [u8]) -> bool {
+        early self.at >= output.len() => false
+        output[self.at] = byte
+        self.at += 1
+        true
+    }
+    fn emit(self: &var Self, data: &[u8], output: &var [u8]) -> bool {
+        const stop = self.at + data.len()
+        early stop > output.len() => false
+        alert.copy(data, &var output[self.at..stop])
+        self.at = stop
+        true
+    }
+    fn extra(self: &var Self, value: &[u8], output: &var [u8]) -> bool {
+        early !self.put(mark.Byte.comma.raw(), output) => false
+        self.emit(value, output)
+    }
+    fn line(self: &var Self, first: bool, name: &[u8], output: &var [u8]) -> bool {
+        early !first && !self.put(mark.Byte.line.raw(), output) => false
+        early !self.emit(name, output) => false
+        self.put(mark.Byte.colon.raw(), output)
+    }
+    fn entry(self: &var Self, first: bool, name: &[u8], output: &var [u8]) -> bool {
+        early !first && !self.put(mark.Byte.split.raw(), output) => false
+        self.emit(name, output)
+    }
+    fn space(self: &var Self, output: &var [u8]) {
+        early !self.gap
+        output[self.at] = mark.Byte.space.raw()
+        self.at += 1
+        self.gap = false
+    }
+    fn push(self: &var Self, byte: u8, output: &var [u8]) -> bool {
+        const need = token.one(self.gap) + 1
+        early output.len() - self.at < need => false
+        self.space(output)
+        output[self.at] = byte
+        self.at += 1
+        true
+    }
+    fn mark(self: &var Self) -> bool {
+        self.gap = true
+        true
+    }
+    fn feed(self: &var Self, byte: u8, output: &var [u8]) -> bool {
+        early token.class(byte) == 1 => self.mark()
+        self.push(byte, output)
+    }
+}
+
+pub fn trim(input: &[u8], output: &var [u8]) -> Option<usize> {
+    early !token.clean(input) => Option.none
+    const range = token.trim(input)
+    let writer = Writer { at: 0, gap: false }
+    for index in range.start..range.end {
+        early !writer.feed(input[index], output) => Option.none
+    }
+    Option.some(writer.at)
+}
+
+fn less(data: &[u8], left: code.Span, right: code.Span, tie: bool) -> bool {
+    const first = encode.compare(&data[left.start..left.end], &data[right.start..right.end])
+    early first == 1 => true
+    early first == 2 => false
+    early !tie => false
+    encode.compare(&data[left.value..left.stop], &data[right.value..right.stop]) == 1
+}
+
+fn sort(data: &[u8], spans: &var [code.Span], count: usize, tie: bool) {
+    for index in 1..count {
+        const key = spans[index]
+        let cursor = index
+        loop {
+            early cursor == 0 => break
+            early !less(data, key, spans[cursor - 1], tie) => break
+            spans[cursor] = spans[cursor - 1]
+            cursor -= 1
+        }
+        spans[cursor] = key
+    }
+}
+
+fn fold(name: &[u8], output: &var [u8]) -> Option<usize> {
+    early output.len() < name.len() => Option.none
+    for index in 0..name.len() {
+        output[index] = text.fold(name[index])
+    }
+    Option.some(name.len())
+}
+
+Set : Self {
+    pub fn query(self: Self, output: &var [u8]) -> mark.Outcome {
+        const table = self.table
+        const count = table.spans.len()
+        early count == 0 => mark.Outcome { written: 0, fault: mark.Fault.none.raw(), valid: true }
+        early count > max => mark.Outcome.fail(mark.Fault.limit.raw())
+        let store = List.filled(arena, zero)
+        let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
+        let used: usize = 0
+        for index in 0..count {
+            early !scope.valid(index, table) => mark.Outcome.fail(mark.Fault.query.raw())
+            const item = table.spans[index]
+            const start = used
+            const first = switch encode.text(&table.data[item.start..item.end], false, &var store[used..arena]) {
+                Option.some(width) => width
+                Option.none => arena + 1
+            }
+            early first > arena => mark.Outcome.fail(mark.Fault.limit.raw())
+            used += first
+            const end = used
+            const second = switch encode.text(&table.data[item.value..item.stop], false, &var store[used..arena]) {
+                Option.some(width) => width
+                Option.none => arena + 1
+            }
+            early second > arena => mark.Outcome.fail(mark.Fault.limit.raw())
+            used += second
+            spans[index] = code.Span { start, end, value: end, stop: used }
+        }
+        sort(&store[..used], &var spans, count, true)
+        let writer = Writer { at: 0, gap: false }
+        for index in 0..count {
+            const item = spans[index]
+            early index > 0 && !writer.put(mark.Byte.join.raw(), output) => mark.Outcome.fail(mark.Fault.short.raw())
+            early !writer.emit(&store[item.start..item.end], output) => mark.Outcome.fail(mark.Fault.short.raw())
+            early !writer.put(mark.Byte.equal.raw(), output) => mark.Outcome.fail(mark.Fault.short.raw())
+            early !writer.emit(&store[item.value..item.stop], output) => mark.Outcome.fail(mark.Fault.short.raw())
+        }
+        mark.Outcome { written: writer.at, fault: mark.Fault.none.raw(), valid: true }
+    }
+    pub fn headers(self: Self, canonical: &var [u8], signed: &var [u8]) -> Header {
+        const table = self.table
+        const count = table.spans.len()
+        early count == 0 => bad(mark.Fault.header.raw())
+        early count > max => bad(mark.Fault.limit.raw())
+        let store = List.filled(arena, zero)
+        let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
+        let used: usize = 0
+        for index in 0..count {
+            early !scope.valid(index, table) => bad(mark.Fault.header.raw())
+            const item = table.spans[index]
+            const name = &table.data[item.start..item.end]
+            const value = &table.data[item.value..item.stop]
+            early !token.word(name) || !token.clean(value) => bad(mark.Fault.header.raw())
+            const start = used
+            const first = switch fold(name, &var store[used..arena]) {
+                Option.some(width) => width
+                Option.none => arena + 1
+            }
+            early first > arena => bad(mark.Fault.limit.raw())
+            used += first
+            const end = used
+            const second = switch trim(value, &var store[used..arena]) {
+                Option.some(width) => width
+                Option.none => arena + 1
+            }
+            early second > arena => bad(mark.Fault.limit.raw())
+            used += second
+            spans[index] = code.Span { start, end, value: end, stop: used }
+        }
+        sort(&store[..used], &var spans, count, false)
+        let left = Writer { at: 0, gap: false }
+        let right = Writer { at: 0, gap: false }
+        let prior = code.Span { start: 0, end: 0, value: 0, stop: 0 }
+        for index in 0..count {
+            const item = spans[index]
+            const name = &store[item.start..item.end]
+            const value = &store[item.value..item.stop]
+            const same = index > 0 && alert.same(&store[prior.start..prior.end], name)
+            const full = same && !left.extra(value, canonical)
+            early full => bad(mark.Fault.short.raw())
+            early same => continue
+            early !left.line(index == 0, name, canonical) => bad(mark.Fault.short.raw())
+            early !left.emit(value, canonical) => bad(mark.Fault.short.raw())
+            early !right.entry(index == 0, name, signed) => bad(mark.Fault.short.raw())
+            prior = item
+        }
+        early !left.put(mark.Byte.line.raw(), canonical) => bad(mark.Fault.short.raw())
+        Header { canonical: left.at, signed: right.at, fault: mark.Fault.none.raw(), valid: true }
+    }
+}
+
+pub fn build(parts: Parts, output: &var [u8]) -> mark.Outcome {
+    early !token.word(parts.method) => mark.Outcome.fail(mark.Fault.scope.raw())
+    early parts.resource.len() == 0 || parts.resource[0] != mark.Byte.slash.raw() => mark.Outcome.fail(mark.Fault.scope.raw())
+    early parts.headers.len() == 0 || parts.signed.len() == 0 => mark.Outcome.fail(mark.Fault.header.raw())
+    early !encode.lower(parts.digest) => mark.Outcome.fail(mark.Fault.header.raw())
+    let writer = scope.Pack { at: 0 }
+    early !writer.emit(parts.method, output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.put(mark.Byte.line.raw(), output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.emit(parts.resource, output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.put(mark.Byte.line.raw(), output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.emit(parts.query, output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.put(mark.Byte.line.raw(), output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.emit(parts.headers, output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.put(mark.Byte.line.raw(), output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.emit(parts.signed, output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.put(mark.Byte.line.raw(), output) => mark.Outcome.fail(mark.Fault.short.raw())
+    early !writer.emit(parts.digest, output) => mark.Outcome.fail(mark.Fault.short.raw())
+    mark.Outcome { written: writer.at, fault: mark.Fault.none.raw(), valid: true }
+}
