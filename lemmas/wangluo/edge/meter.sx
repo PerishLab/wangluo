@@ -1,0 +1,64 @@
+import clock
+import entropy
+import wangluo.client.port
+
+enum Scale: u64 {
+    second = 1000000000
+    milli = 1000000
+}
+
+Scale : Copy {}
+
+pub struct Meter {
+    ready: u8
+}
+
+Meter : Copy {}
+
+Meter : Self {
+    pub fn open() -> Meter {
+        switch clock.steady() {
+            Result.ok(now) => Meter { ready: 1 }
+            Result.err(fault) => Meter { ready: 0 }
+        }
+    }
+    pub fn after(delay: u64) -> Option<u64> {
+        let meter = Meter.open()
+        port.due(&var meter, delay)
+    }
+    pub fn delay(millis: u64) -> Option<u64> {
+        const limit: u64 = 18446744073709
+        early millis > limit => Option.none
+        Meter.after(millis * Scale.milli.raw())
+    }
+    pub fn pause(millis: u64) -> bool {
+        switch clock.pause(millis) {
+            Result.ok(count) => count == 0
+            Result.err(fault) => false
+        }
+    }
+}
+
+Meter : port.Meter {
+    fn wall(self: &var Meter) -> Option<u64> {
+        early self.ready == 0 => Option.none
+        switch clock.wall() {
+            Result.ok(value) => Option.some(value / Scale.second.raw())
+            Result.err(fault) => Option.none
+        }
+    }
+    fn steady(self: &var Meter) -> Option<u64> {
+        early self.ready == 0 => Option.none
+        switch clock.steady() {
+            Result.ok(value) => Option.some(value)
+            Result.err(fault) => Option.none
+        }
+    }
+    fn fill(self: &var Meter, target: &var [u8]) -> bool {
+        early self.ready == 0 => false
+        switch entropy.fill(target) {
+            Result.ok(got) => got == target.len()
+            Result.err(fault) => false
+        }
+    }
+}

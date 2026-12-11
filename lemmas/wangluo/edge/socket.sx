@@ -1,0 +1,226 @@
+import net
+import wangluo.client.port
+import wangluo.name.text
+import wangluo.wire.token
+
+enum Limit: usize {
+    chunk = 8192
+    turns = 256
+    four = 6
+    six = 18
+}
+
+Limit : Copy {}
+
+enum State: u8 {
+    closed = 0
+    opened = 1
+    live = 2
+}
+
+State : Copy {}
+
+enum Mask: u16 {
+    byte = 255
+    shift = 8
+}
+
+Mask : Copy {}
+
+pub struct Stream {
+    socket: net.Socket
+    family: u8
+    state: u8
+}
+
+fn family(target: port.Address) -> u8 {
+    switch target.host.family {
+        text.Family.four => 4
+        text.Family.six => 6
+    }
+}
+
+pub fn kind(target: port.Address, packet: bool) -> net.Kind {
+    switch target.host.family {
+        text.Family.four => {
+            early packet => net.Kind.packet
+            net.Kind.stream
+        }
+        text.Family.six => {
+            early packet => net.Kind.gram
+            net.Kind.wide
+        }
+    }
+}
+
+pub fn encode(target: port.Address, output: &var [u8]) -> usize {
+    switch target.host.family {
+        text.Family.four => {
+            early output.len() < Limit.four.raw() => 0
+            for index in 0..4 {
+                output[index] = target.host.four.octets[index]
+            }
+            output[4] = (target.port >> Mask.shift.raw()).as<u8>()
+            output[5] = (target.port & Mask.byte.raw()).as<u8>()
+            Limit.four.raw()
+        }
+        text.Family.six => {
+            early output.len() < Limit.six.raw() => 0
+            let at: usize = 0
+            for index in 0..8 {
+                const part = target.host.six.segments[index]
+                output[at] = (part >> Mask.shift.raw()).as<u8>()
+                at += 1
+                output[at] = (part & Mask.byte.raw()).as<u8>()
+                at += 1
+            }
+            output[at] = (target.port >> Mask.shift.raw()).as<u8>()
+            at += 1
+            output[at] = (target.port & Mask.byte.raw()).as<u8>()
+            Limit.six.raw()
+        }
+    }
+}
+
+pub fn map(fault: Fault, fallback: u8) -> u8 {
+    switch fault {
+        Fault.expired => port.Error.expired.raw()
+        Fault.end => port.Error.closed.raw()
+        Fault.busy => port.Error.expired.raw()
+        Fault.denied => fallback
+        Fault.full => port.Error.space.raw()
+        Fault.alien => fallback
+        Fault.fault => fallback
+        Fault.unknown => fallback
+    }
+}
+
+fn busy(fault: Fault) -> bool {
+    switch fault {
+        Fault.busy => true
+        Fault.end => false
+        Fault.full => false
+        Fault.denied => false
+        Fault.expired => false
+        Fault.alien => false
+        Fault.fault => false
+        Fault.unknown => false
+    }
+}
+
+fn retry(fault: Fault, fallback: u8) -> u8 {
+    early busy(fault) => port.Error.space.raw()
+    map(fault, fallback)
+}
+
+fn poll(fault: Fault, fallback: u8) -> u8 {
+    early busy(fault) => port.Error.none.raw()
+    map(fault, fallback)
+}
+
+pub view Handle {
+    pub socket: &var net.Socket
+}
+
+Handle : Self {
+    fn wait(self: Self, fallback: u8) -> u8 {
+        switch net.poll(self.socket) {
+            Result.ok(count) => port.Error.none.raw()
+            Result.err(fault) => poll(fault, fallback)
+        }
+    }
+    pub fn connect(self: Self, address: &[u8], due: u64) -> u8 {
+        for turn in 0..Limit.turns.raw() {
+            const done = switch net.connect(self.socket, address, due) {
+                Result.ok(count) => port.Error.none.raw()
+                Result.err(fault) => retry(fault, port.Error.connect.raw())
+            }
+            early done != port.Error.space.raw() => done
+            const step = self.wait(port.Error.connect.raw())
+            early step != port.Error.none.raw() => step
+        }
+        port.Error.expired.raw()
+    }
+    pub fn read(self: Self, target: &var [u8], due: u64) -> port.Outcome {
+        early target.len() == 0 => port.good(0)
+        const span = token.clip(target.len(), Limit.chunk.raw(), Limit.chunk.raw().into<u64>())
+        for turn in 0..Limit.turns.raw() {
+            const got = switch net.read(self.socket, &var target[..span], due) {
+                Result.ok(count) => port.good(count)
+                Result.err(fault) => port.fail(retry(fault, port.Error.closed.raw()))
+            }
+            early got.error != port.Error.space.raw() => got
+            const step = self.wait(port.Error.closed.raw())
+            early step != port.Error.none.raw() => port.fail(step)
+        }
+        port.fail(port.Error.expired.raw())
+    }
+    pub fn write(self: Self, source: &[u8], due: u64) -> port.Outcome {
+        early source.len() == 0 => port.good(0)
+        const span = token.clip(source.len(), Limit.chunk.raw(), Limit.chunk.raw().into<u64>())
+        for turn in 0..Limit.turns.raw() {
+            const got = switch net.write(self.socket, &source[..span], due) {
+                Result.ok(count) => port.good(count)
+                Result.err(fault) => port.fail(retry(fault, port.Error.closed.raw()))
+            }
+            early got.error != port.Error.space.raw() => got
+            const step = self.wait(port.Error.closed.raw())
+            early step != port.Error.none.raw() => port.fail(step)
+        }
+        port.fail(port.Error.expired.raw())
+    }
+    pub async fn ready(self: Self, due: u64) -> Result<usize, Fault> {
+        const armed = net.arm(self.socket, due)?
+        early armed != 0 => Result.ok(armed)
+        net.wait(self.socket).await
+    }
+}
+
+fn drop(done: Result<usize, Fault>) {
+    const ok = switch done {
+        Result.ok(count) => count == 0
+        Result.err(fault) => false
+    }
+    early ok
+}
+
+Stream : Self {
+    pub fn open(target: port.Address) -> Result<Stream, u8> {
+        switch net.open(kind(target, false)) {
+            Result.ok(socket) => Result.ok(Stream { socket, family: family(target), state: State.opened.raw() })
+            Result.err(fault) => Result.err(map(fault, port.Error.connect.raw()))
+        }
+    }
+    pub fn close(self: Self) {
+        drop(net.close(self.socket))
+    }
+    pub fn live(self: &Self) -> bool {
+        self.state == State.live.raw()
+    }
+}
+
+Stream : port.Wire {
+    fn connect(self: &var Stream, target: port.Address, due: u64) -> u8 {
+        early self.state != State.opened.raw() || self.family != family(target) => port.Error.connect.raw()
+        let raw: [u8; 18] = [0; 18]
+        const size = encode(target, &var raw)
+        early size == 0 => port.Error.connect.raw()
+        const code = (Handle { socket: &var self.socket }).connect(&raw[..size], due)
+        early code != port.Error.none.raw() => code
+        self.state = State.live.raw()
+        port.Error.none.raw()
+    }
+    fn read(self: &var Stream, target: &var [u8], due: u64) -> port.Outcome {
+        early self.state != State.live.raw() => port.fail(port.Error.closed.raw())
+        (Handle { socket: &var self.socket }).read(target, due)
+    }
+    fn write(self: &var Stream, source: &[u8], due: u64) -> port.Outcome {
+        early self.state != State.live.raw() => port.fail(port.Error.closed.raw())
+        (Handle { socket: &var self.socket }).write(source, due)
+    }
+    fn shut(self: &var Stream) {
+        early self.state == State.closed.raw()
+        self.state = State.closed.raw()
+        drop(net.free(&var self.socket))
+    }
+}

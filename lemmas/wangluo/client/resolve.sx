@@ -1,0 +1,172 @@
+import wangluo.client.port
+import wangluo.endpoint
+import wangluo.name.{answer, book, host, label, query, seek, text}
+
+const packet: usize = 4096
+const turns: usize = 64
+const zero: u8 = 0
+
+pub view Plan {
+    pub table: host.Table
+    pub book: book.Book
+    pub tag: u16
+    pub due: u64
+}
+
+Plan : Copy {}
+
+pub struct Result {
+    pub host: text.Host
+    pub error: u8
+}
+
+Result : Copy {}
+
+view Task {
+    plan: Plan
+    target: &[u8]
+    kind: query.Kind
+}
+
+Task : Copy {}
+
+struct Call {
+    peer: text.Host
+    stream: bool
+    due: u64
+}
+
+Call : Copy {}
+
+struct Turn {
+    step: seek.Step
+    error: u8
+    stop: bool
+}
+
+Turn : Copy {}
+
+struct Pump {
+    wire: List<u8>
+    reply: List<u8>
+}
+
+fn bad(error: u8) -> Result {
+    const empty = text.Host { family: text.Family.four, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
+    Result { host: empty, error }
+}
+
+fn good(item: text.Host) -> Result {
+    Result { host: item, error: port.Error.none.raw() }
+}
+
+fn active(step: seek.Step) -> bool {
+    step == seek.Step.ask || step == seek.Step.retry || step == seek.Step.follow
+}
+
+fn finish(store: &seek.Store) -> Result {
+    switch store.host() {
+        Option.some(item) => good(item)
+        Option.none => bad(port.Error.resolve.raw())
+    }
+}
+
+fn missed(engine: &var seek.Engine, store: &var seek.Store) -> Turn {
+    const next = engine.miss(store)
+    Turn { step: next, error: port.Error.resolve.raw(), stop: !active(next) }
+}
+
+fn advance(engine: &var seek.Engine, store: &var seek.Store, reply: &[u8], got: port.Outcome) -> Turn {
+    early got.error == port.Error.expired.raw() => Turn { step: seek.Step.fail, error: port.Error.expired.raw(), stop: true }
+    early got.error != port.Error.none.raw() || got.count == 0 => missed(engine, store)
+    const next = engine.feed(store, &reply[..got.count])
+    early next == seek.Step.done || next == seek.Step.found => Turn { step: next, error: port.Error.none.raw(), stop: true }
+    early next == seek.Step.fail => Turn { step: next, error: port.Error.resolve.raw(), stop: true }
+    const done = !active(next) && next != seek.Step.ignore
+    Turn { step: next, error: port.Error.resolve.raw(), stop: done }
+}
+
+fn fail(error: u8) -> Turn {
+    Turn { step: seek.Step.fail, error, stop: true }
+}
+
+view State {
+    engine: &var seek.Engine
+    store: &var seek.Store
+}
+
+Pump : Self {
+    fn create() -> Pump {
+        Pump {
+            wire: List.filled(packet, zero),
+            reply: List.filled(packet, zero),
+        }
+    }
+    fn step(self: &var Self, call: Call, state: &var State, channel: &var port.Packet) -> Turn {
+        const width = switch state.engine.packet(state.store, &var self.wire[..packet]) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early width == 0 => fail(port.Error.resolve.raw())
+        const item = port.Query {
+            peer: port.Address { host: call.peer, port: endpoint.domain },
+            stream: call.stream,
+            request: &self.wire[..width],
+            due: call.due,
+        }
+        const got = channel.exchange(item, &var self.reply[..packet])
+        advance(state.engine, state.store, &self.reply[..packet], got)
+    }
+    fn run(self: &var Self, task: Task, channel: &var port.Packet, meter: &var port.Meter) -> Result {
+        let name = List.filled(label.limit, zero)
+        let trail = List.filled(seek.space, zero)
+        let slot = List.filled(answer.space, zero)
+        const route = seek.Route { depth: 0, next: 0, peer: 0, round: 0, stream: 0 }
+        let store = seek.Store {
+            name: &var name[..label.limit],
+            trail: &var trail[..seek.space],
+            used: 0,
+            tail: 0,
+            slot: &var slot[..answer.space],
+            route,
+        }
+        let engine = seek.Engine {
+            table: task.plan.table,
+            book: task.plan.book,
+            tag: task.plan.tag,
+            want: task.kind,
+            step: seek.Step.fail,
+            cause: seek.Cause.none,
+        }
+        const first = engine.start(&var store, task.target, task.kind)
+        early first == seek.Step.found || first == seek.Step.done => finish(&store)
+        early first == seek.Step.fail => bad(port.Error.resolve.raw())
+        for turn in 0..turns {
+            early port.expired(meter, task.plan.due) => bad(port.Error.expired.raw())
+            const stream = store.route.stream != 0
+            let state = State { engine: &var engine, store: &var store }
+            const found = switch state.engine.peer(state.store) {
+                Option.some(peer) => self.step(Call { peer, stream, due: task.plan.due }, &var state, channel)
+                Option.none => fail(port.Error.resolve.raw())
+            }
+            early found.stop && found.error == port.Error.none.raw() => finish(state.store)
+            early found.stop => bad(found.error)
+        }
+        bad(port.Error.resolve.raw())
+    }
+}
+
+fn search(plan: Plan, channel: &var port.Packet, meter: &var port.Meter, name: &[u8]) -> Result {
+    let pump = Pump.create()
+    const first = pump.run(Task { plan, target: name, kind: query.Kind.four }, channel, meter)
+    early first.error == port.Error.none.raw() || first.error == port.Error.expired.raw() => first
+    pump.run(Task { plan, target: name, kind: query.Kind.six }, channel, meter)
+}
+
+pub fn find(plan: Plan, channel: &var port.Packet, meter: &var port.Meter, name: &[u8]) -> Result {
+    early name.len() == 0 => bad(port.Error.invalid.raw())
+    switch (text.Source { bytes: name }).host() {
+        Option.some(item) => good(item)
+        Option.none => search(plan, channel, meter, name)
+    }
+}

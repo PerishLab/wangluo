@@ -1,0 +1,157 @@
+import wangluo.client.{pool, port, rest}
+import wangluo.object.{mark, order, response, session}
+import wangluo.secure.alert
+import wangluo.wire.code
+
+enum Limit: usize {
+    chunk = 4096
+    turns = 256
+}
+
+Limit : Copy {}
+
+const zero: u8 = 0
+
+pub view Task {
+    pub grant: mark.Credential
+    pub plan: order.Order
+    pub due: u64
+}
+
+Task : Copy {}
+
+pub struct Answer {
+    pub status: u16
+    pub class: u8
+    pub length: usize
+    pub reuse: bool
+    pub error: u8
+    pub alert: u8
+}
+
+Answer : Copy {}
+
+pub struct Store {
+    node: session.Session
+    scratch: List<u8>
+}
+
+fn fail(error: u8, code: u8) -> Answer {
+    Answer { status: 0, class: mark.Class.fault.raw(), length: 0, reuse: false, error, alert: code }
+}
+
+fn drain(data: &[u8], output: &var [u8], node: &var session.Session) -> port.Outcome {
+    let at: usize = 0
+    let wrote: usize = 0
+    for turn in 0..Limit.turns.raw() {
+        early at >= data.len() => port.good(wrote)
+        const step = node.feed(&data[at..], &var output[wrote..])
+        at += step.consumed
+        wrote += step.written
+        early step.stage == code.Stage.failed.raw() => port.fail(port.Error.wire.raw())
+        early step.stage == code.Stage.done.raw() => port.good(wrote)
+        early step.consumed == 0 && step.written == 0 => port.fail(port.Error.space.raw())
+    }
+    port.fail(port.Error.wire.raw())
+}
+
+view Node {
+    node: &var session.Session
+}
+
+Node : Self {
+    fn begin(self: Self, grant: mark.Credential, plan: order.Order) -> bool {
+        self.node.begin(grant, plan)
+    }
+    fn close(self: Self) -> session.Step {
+        self.node.close()
+    }
+    fn stage(self: Self) -> u8 {
+        self.node.stage()
+    }
+}
+
+Store : Self {
+    pub fn create() -> Store {
+        Store {
+            node: session.Session.create(),
+            scratch: List.filled(Limit.chunk.raw(), zero),
+        }
+    }
+    fn reset(self: &var Self, grant: mark.Credential, plan: order.Order) -> bool {
+        early (Node { node: &var self.node }).begin(grant, plan) => true
+        *self = Store.create()
+        (Node { node: &var self.node }).begin(grant, plan)
+    }
+    fn send(self: &var Self, active: &var pool.Pool, wire: &var port.Wire, task: Task) -> u8 {
+        let part = List.filled(Limit.chunk.raw(), zero)
+        let node = &var self.node
+        for turn in 0..Limit.turns.raw() {
+            const step = node.pull(&var part[..Limit.chunk.raw()])
+            early step.fault != code.Fault.none.raw() => port.Error.object.raw()
+            const sent = active.send(wire, &part[..step.written], task.due)
+            early sent != port.Error.none.raw() => sent
+            early step.stage != code.Stage.head.raw() => break
+        }
+        early node.sent() => port.Error.none.raw()
+        let at: usize = 0
+        for turn in 0..Limit.turns.raw() {
+            early node.sent() => port.Error.none.raw()
+            early at >= task.plan.body.len() => port.Error.object.raw()
+            const step = node.push(&task.plan.body[at..], &var part[..Limit.chunk.raw()])
+            early step.fault != code.Fault.none.raw() => port.Error.object.raw()
+            const sent = active.send(wire, &part[..step.written], task.due)
+            early sent != port.Error.none.raw() => sent
+            at += step.consumed
+        }
+        port.Error.object.raw()
+    }
+    fn build(self: &Self, active: &var pool.Pool, written: usize) -> Answer {
+        const node = &self.node
+        const meta = node.meta()
+        active.mark(meta.reuse)
+        Answer {
+            status: meta.status,
+            class: meta.class,
+            length: written,
+            reuse: meta.reuse,
+            error: port.Error.none.raw(),
+            alert: alert.Code.none.raw(),
+        }
+    }
+    fn ended(self: &var Self, active: &var pool.Pool, written: usize) -> Answer {
+        const step = (Node { node: &var self.node }).close()
+        active.mark(false)
+        early step.stage == code.Stage.done.raw() => self.build(active, written)
+        fail(port.Error.closed.raw(), active.alert())
+    }
+    pub fn run(self: &var Self, wire: &var port.Wire, task: Task, sink: &var rest.Sink) -> Answer {
+        early !sink.pool.ready() => fail(port.Error.invalid.raw(), alert.Code.none.raw())
+        early !self.reset(task.grant, task.plan) => fail(port.Error.object.raw(), alert.Code.none.raw())
+        const sent = self.send(sink.pool, wire, task)
+        early sent != port.Error.none.raw() => fail(sent, sink.pool.alert())
+        let written: usize = 0
+        for turn in 0..Limit.turns.raw() {
+            const got = sink.pool.receive(wire, &var self.scratch[..Limit.chunk.raw()], task.due)
+            early got.error != port.Error.none.raw() => fail(got.error, sink.pool.alert())
+            early got.count == 0 => self.ended(sink.pool, written)
+            const fed = drain(&self.scratch[..got.count], &var sink.output[written..], &var self.node)
+            early fed.error != port.Error.none.raw() => fail(fed.error, sink.pool.alert())
+            written += fed.count
+            early (Node { node: &var self.node }).stage() == code.Stage.done.raw() => self.build(sink.pool, written)
+        }
+        fail(port.Error.wire.raw(), sink.pool.alert())
+    }
+    pub fn tag(self: &Self, output: &var [u8]) -> Option<usize> {
+        const node = &self.node
+        node.tag(output)
+    }
+    pub fn header(self: &Self, name: &[u8], output: &var [u8]) -> Option<usize> {
+        const node = &self.node
+        node.header(name, output)
+    }
+    pub fn meta(self: &Self) -> response.Meta {
+        const node = &self.node
+        node.meta()
+    }
+}

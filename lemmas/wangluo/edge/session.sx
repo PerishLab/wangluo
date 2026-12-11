@@ -1,0 +1,138 @@
+import wangluo.client.{pool, port, resolve, route}
+import wangluo.edge.{file, meter, packet, socket}
+import wangluo.endpoint
+import wangluo.name.{book, host, text}
+import wangluo.trust.chain
+
+enum Limit: usize {
+    file = 4096
+    rows = 32
+    peers = 4
+    search = 6
+}
+
+Limit : Copy {}
+
+enum Shift: u16 {
+    high = 8
+}
+
+Shift : Copy {}
+
+const zero: u8 = 0
+
+pub view Link {
+    pub host: &[u8]
+    pub port: u16
+    pub protocol: &[u8]
+    pub roots: chain.Bundle
+    pub due: u64
+}
+
+Link : Copy {}
+
+pub struct Session {
+    pub pool: pool.Pool
+    pub wire: socket.Stream
+}
+
+view Gate {
+    pool: &var pool.Pool
+}
+
+fn tag(clock: &var port.Meter) -> u16 {
+    let raw: [u8; 2] = [0; 2]
+    early !clock.fill(&var raw) => 1
+    (raw[0].into<u16>() << Shift.high.raw()) | raw[1].into<u16>()
+}
+
+fn locate(clock: &var port.Meter, domain: &[u8], due: u64) -> resolve.Result {
+    let hosts = List.filled(Limit.file.raw(), zero)
+    let names = List.filled(Limit.file.raw(), zero)
+    const first = switch file.hosts(&var hosts[..Limit.file.raw()]) {
+        Option.some(size) => size
+        Option.none => 0
+    }
+    const second = switch file.names(&var names[..Limit.file.raw()]) {
+        Option.some(size) => size
+        Option.none => 0
+    }
+    const blank = text.Host { family: text.Family.four, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
+    let rows: [host.Row; 32] = [host.Row { start: 0, end: 0, host: blank }; 32]
+    let peers: [text.Host; 4] = [blank; 4]
+    let search: [book.Span; 6] = [book.Span { start: 0, end: 0 }; 6]
+    const plan = resolve.Plan {
+        table: file.table(&hosts[..first], &var rows),
+        book: file.guide(&names[..second], &var peers, &var search),
+        tag: tag(clock),
+        due,
+    }
+    let dialer = packet.Dialer.open(true)
+    resolve.find(plan, &var dialer, clock, domain)
+}
+
+fn connect(link: Link, target: port.Address, clock: &var port.Meter) -> Result<Session, u8> {
+    let wire = socket.Stream.open(target)?
+    let active = pool.Pool.create()
+    const dial = pool.Dial { host: link.host, address: target, protocol: link.protocol, roots: link.roots, due: link.due }
+    const error = active.connect(&var wire, clock, dial)
+    early error == port.Error.none.raw() => Result.ok(Session { pool: active, wire })
+    wire.close()
+    Result.err(error)
+}
+
+Gate : Self {
+    fn reuse(self: Self, origin: route.Origin) -> bool {
+        self.pool.reuse(origin)
+    }
+    fn close(self: Self, wire: &var port.Wire, due: u64) {
+        self.pool.close(wire, due)
+    }
+}
+
+Session : Self {
+    pub fn dial(link: Link) -> Result<Session, u8> {
+        early link.host.len() == 0 || link.port == 0 => Result.err(port.Error.invalid.raw())
+        let clock = meter.Meter.open()
+        const found = locate(&var clock, link.host, link.due)
+        early found.error != port.Error.none.raw() => Result.err(found.error)
+        connect(link, port.Address { host: found.host, port: link.port }, &var clock)
+    }
+    pub fn reuse(self: &var Self, origin: route.Origin) -> bool {
+        (Gate { pool: &var self.pool }).reuse(origin)
+    }
+    pub fn close(self: &var Self, due: u64) {
+        (Gate { pool: &var self.pool }).close(&var self.wire, due)
+    }
+    pub fn ready(self: &Self) -> bool {
+        const active = &self.pool
+        const wire = &self.wire
+        active.ready() && wire.live()
+    }
+    pub fn reused(self: &Self) -> bool {
+        const active = &self.pool
+        active.reused()
+    }
+    pub fn uses(self: &Self) -> u64 {
+        const active = &self.pool
+        active.uses()
+    }
+    pub fn alert(self: &Self) -> u8 {
+        const active = &self.pool
+        active.alert()
+    }
+    pub fn error(self: &Self) -> u8 {
+        const active = &self.pool
+        active.error()
+    }
+    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+        const active = &self.pool
+        active.protocol(output)
+    }
+}
+
+pub fn finish(session: Session, due: u64) {
+    let live = session
+    live.close(due)
+    live.wire.close()
+}

@@ -1,0 +1,59 @@
+import fs
+import wangluo.name.{book, host, text}
+
+enum Limit: usize {
+    turns = 32
+}
+
+Limit : Copy {}
+
+fn finish(file: fs.File, size: Option<usize>) -> Option<usize> {
+    const shut = fs.close(file)
+    switch shut {
+        Result.ok(done) => size
+        Result.err(fault) => size
+    }
+}
+
+fn read(file: &fs.File, target: &var [u8]) -> Option<usize> {
+    let used: usize = 0
+    for step in 0..Limit.turns.raw() {
+        early used >= target.len() => Option.some(used)
+        const got = switch fs.read(file, used.into<u64>(), &var target[used..]) {
+            Result.ok(count) => Option.some(count)
+            Result.err(fault) => Option.none
+        }
+        const count = got?
+        early count == 0 => Option.some(used)
+        used += count
+    }
+    Option.some(used)
+}
+
+pub fn load(path: &[u8], target: &var [u8]) -> Option<usize> {
+    switch fs.open(path, fs.Access.read) {
+        Result.ok(file) => {
+            const got = read(&file, target)
+            finish(file, got)
+        }
+        Result.err(fault) => Option.none
+    }
+}
+
+pub fn hosts(target: &var [u8]) -> Option<usize> {
+    const path: [u8; 10] = [47, 101, 116, 99, 47, 104, 111, 115, 116, 115]
+    load(&path, target)
+}
+
+pub fn names(target: &var [u8]) -> Option<usize> {
+    const path: [u8; 16] = [47, 101, 116, 99, 47, 114, 101, 115, 111, 108, 118, 46, 99, 111, 110, 102]
+    load(&path, target)
+}
+
+pub fn table(source: &[u8], rows: &var [host.Row]) -> host.Table {
+    host.parse(source, rows)
+}
+
+pub fn guide(source: &[u8], peers: &var [text.Host], search: &var [book.Span]) -> book.Book {
+    book.parse(source, peers, search)
+}

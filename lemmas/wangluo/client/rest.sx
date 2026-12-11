@@ -1,0 +1,240 @@
+import wangluo.client.{pool, port, route}
+import wangluo.name.text
+import wangluo.secure.alert
+import wangluo.wire.{client, code, request}
+
+enum Limit: usize {
+    chunk = 4096
+    path = 2048
+    turns = 256
+    hops = 5
+}
+
+Limit : Copy {}
+
+const zero: u8 = 0
+const see: u16 = 303
+
+pub view Sink {
+    pub pool: &var pool.Pool
+    pub output: &var [u8]
+}
+
+pub view Request {
+    pub method: &[u8]
+    pub host: &[u8]
+    pub target: &[u8]
+    pub headers: code.Table
+    pub body: &[u8]
+    pub due: u64
+}
+
+Request : Copy {}
+
+pub struct Reply {
+    pub status: u16
+    pub length: usize
+    pub reuse: bool
+    pub hops: u8
+    pub error: u8
+    pub alert: u8
+}
+
+Reply : Copy {}
+
+pub struct Agent {
+    reader: client.Client
+    scratch: List<u8>
+}
+
+fn fail(error: u8, code: u8, hops: u8) -> Reply {
+    Reply { status: 0, length: 0, reuse: false, hops, error, alert: code }
+}
+
+pub fn mode(body: &[u8]) -> u8 {
+    early body.len() > 0 => code.Body.fixed.raw()
+    code.Body.none.raw()
+}
+
+pub fn send(session: &var pool.Pool, wire: &var port.Wire, sender: &var request.Sender, item: Request) -> u8 {
+    let part = List.filled(Limit.chunk.raw(), zero)
+    for turn in 0..Limit.turns.raw() {
+        early sender.stage() != code.Stage.head.raw() => break
+        const step = sender.pull(&var part[..Limit.chunk.raw()])
+        early step.fault != code.Fault.none.raw() => port.Error.wire.raw()
+        const sent = session.send(wire, &part[..step.written], item.due)
+        early sent != port.Error.none.raw() => sent
+    }
+    early sender.stage() == code.Stage.done.raw() => port.Error.none.raw()
+    early sender.stage() != code.Stage.body.raw() => port.Error.wire.raw()
+    let at: usize = 0
+    for turn in 0..Limit.turns.raw() {
+        early sender.stage() == code.Stage.done.raw() => port.Error.none.raw()
+        early at >= item.body.len() => port.Error.wire.raw()
+        const step = sender.push(&item.body[at..], &var part[..Limit.chunk.raw()])
+        early step.fault != code.Fault.none.raw() => port.Error.wire.raw()
+        const sent = session.send(wire, &part[..step.written], item.due)
+        early sent != port.Error.none.raw() => sent
+        at += step.consumed
+    }
+    port.Error.wire.raw()
+}
+
+pub fn drain(data: &[u8], output: &var [u8], reader: &var client.Client) -> port.Outcome {
+    let at: usize = 0
+    let wrote: usize = 0
+    for turn in 0..Limit.turns.raw() {
+        early at >= data.len() => port.good(wrote)
+        const step = reader.feed(&data[at..], &var output[wrote..])
+        at += step.consumed
+        wrote += step.written
+        early step.stage == code.Stage.failed.raw() => port.fail(port.Error.wire.raw())
+        early step.stage == code.Stage.done.raw() => port.good(wrote)
+        early step.consumed == 0 && step.written == 0 => port.fail(port.Error.space.raw())
+    }
+    port.fail(port.Error.wire.raw())
+}
+
+fn finish(session: &var pool.Pool, reader: &client.Client, written: usize, hops: u8) -> Reply {
+    const reuse = reader.keep()
+    session.mark(reuse)
+    Reply {
+        status: reader.status().status,
+        length: written,
+        reuse,
+        hops,
+        error: port.Error.none.raw(),
+        alert: alert.Code.none.raw(),
+    }
+}
+
+fn ended(session: &var pool.Pool, reader: &var client.Client, written: usize, hops: u8) -> Reply {
+    const step = reader.close()
+    session.mark(false)
+    early step.stage == code.Stage.done.raw() => Reply {
+        status: reader.status().status,
+        length: written,
+        reuse: false,
+        hops,
+        error: port.Error.none.raw(),
+        alert: alert.Code.none.raw(),
+    }
+    fail(port.Error.closed.raw(), session.alert(), hops)
+}
+
+fn select(flag: bool, left: &[u8], right: &[u8]) -> &[u8] {
+    early flag => left
+    right
+}
+
+view Reader {
+    core: &var client.Client
+}
+
+Reader : Self {
+    fn begin(self: Self, head: bool) -> bool {
+        self.core.begin(head)
+    }
+    fn stage(self: Self) -> u8 {
+        self.core.stage()
+    }
+}
+
+fn bare(method: &[u8]) -> bool {
+    const head: [u8; 4] = [72, 69, 65, 68]
+    text.equal(method, &head)
+}
+
+Agent : Self {
+    pub fn create() -> Agent {
+        Agent {
+            reader: client.Client.create(),
+            scratch: List.filled(Limit.chunk.raw(), zero),
+        }
+    }
+    fn reset(self: &var Self, head: bool) -> bool {
+        early (Reader { core: &var self.reader }).begin(head) => true
+        *self = Agent.create()
+        (Reader { core: &var self.reader }).begin(head)
+    }
+    fn read(self: &var Self, wire: &var port.Wire, due: u64, sink: &var Sink) -> Reply {
+        let written: usize = 0
+        for turn in 0..Limit.turns.raw() {
+            const got = sink.pool.receive(wire, &var self.scratch[..Limit.chunk.raw()], due)
+            early got.error != port.Error.none.raw() => fail(got.error, sink.pool.alert(), 0)
+            early got.count == 0 => ended(sink.pool, &var self.reader, written, 0)
+            const fed = drain(&self.scratch[..got.count], &var sink.output[written..], &var self.reader)
+            early fed.error != port.Error.none.raw() => fail(fed.error, sink.pool.alert(), 0)
+            written += fed.count
+            early (Reader { core: &var self.reader }).stage() == code.Stage.done.raw() => finish(sink.pool, &self.reader, written, 0)
+        }
+        fail(port.Error.wire.raw(), sink.pool.alert(), 0)
+    }
+    pub fn exchange(self: &var Self, wire: &var port.Wire, item: Request, sink: &var Sink) -> Reply {
+        early !sink.pool.ready() => fail(port.Error.invalid.raw(), alert.Code.none.raw(), 0)
+        const plan = request.Plan {
+            method: item.method,
+            target: item.target,
+            host: item.host,
+            headers: item.headers,
+            mode: mode(item.body),
+        }
+        let sender = request.Sender.open(plan, item.body.len().into<u64>())
+        early sender.stage() == code.Stage.failed.raw() => fail(port.Error.wire.raw(), alert.Code.none.raw(), 0)
+        early !self.reset(bare(item.method)) => fail(port.Error.wire.raw(), alert.Code.none.raw(), 0)
+        const sent = send(sink.pool, wire, &var sender, item)
+        early sent != port.Error.none.raw() => fail(sent, sink.pool.alert(), 0)
+        self.read(wire, item.due, sink)
+    }
+    fn redirect(self: &Self, active: &pool.Pool, output: &var [u8]) -> route.Step {
+        const key: [u8; 8] = [108, 111, 99, 97, 116, 105, 111, 110]
+        let raw = List.filled(Limit.path.raw(), zero)
+        const width = switch self.header(&key, &var raw[..Limit.path.raw()]) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early width == 0 => route.Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+        let base = List.filled(256, zero)
+        const size = switch active.host(&var base[..256]) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early size == 0 => route.Step { written: 0, error: port.Error.redirect.raw(), valid: false }
+        const origin = route.Origin { host: &base[..size], port: active.port() }
+        route.target(origin, &raw[..width], output)
+    }
+    pub fn follow(self: &var Self, wire: &var port.Wire, item: Request, sink: &var Sink) -> Reply {
+        const get: [u8; 3] = [71, 69, 84]
+        const none: [u8; 0] = []
+        let target = List.filled(Limit.path.raw(), zero)
+        let width: usize = 0
+        let switched = false
+        let hops: u8 = 0
+        for turn in 0..Limit.hops.raw() + 1 {
+            const reply = self.exchange(wire, Request {
+                method: select(switched, &get, item.method),
+                target: select(width > 0, &target[..width], item.target),
+                body: select(switched, &none, item.body),
+                ..item
+            }, sink)
+            early reply.error != port.Error.none.raw() => Reply { hops, ..reply }
+            early !route.redirect(reply.status) => Reply { hops, ..reply }
+            early turn >= Limit.hops.raw() => fail(port.Error.redirect.raw(), alert.Code.none.raw(), hops)
+            early !reply.reuse => fail(port.Error.closed.raw(), alert.Code.none.raw(), hops)
+            const step = self.redirect(sink.pool, &var target[..Limit.path.raw()])
+            early !step.valid => fail(step.error, alert.Code.none.raw(), hops)
+            width = step.written
+            switched = switched || reply.status == see
+            hops += 1
+        }
+        fail(port.Error.redirect.raw(), alert.Code.none.raw(), hops)
+    }
+    pub fn header(self: &Self, name: &[u8], output: &var [u8]) -> Option<usize> {
+        const reader = &self.reader
+        reader.find(name, output)
+    }
+    pub fn status(self: &Self) -> client.Status {
+        const reader = &self.reader
+        reader.status()
+    }
+}

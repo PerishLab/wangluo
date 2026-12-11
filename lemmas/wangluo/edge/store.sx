@@ -1,0 +1,16 @@
+import wangluo.client.{object, port, rest}
+import wangluo.edge.session
+
+pub view Store {
+    pub store: &var object.Store
+}
+
+Store : Self {
+    fn drive(self: Self, wire: &var port.Wire, task: object.Task, sink: rest.Sink) -> object.Answer {
+        let target = sink
+        self.store.run(wire, task, &var target)
+    }
+    pub fn run(self: Self, live: &var session.Session, task: object.Task, output: &var [u8]) -> object.Answer {
+        self.drive(&var live.wire, task, rest.Sink { pool: &var live.pool, output })
+    }
+}

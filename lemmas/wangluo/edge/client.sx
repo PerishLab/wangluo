@@ -1,0 +1,36 @@
+import wangluo.client.{port, rest, stream}
+import wangluo.edge.session
+
+pub view Agent {
+    pub agent: &var rest.Agent
+}
+
+pub view Stream {
+    pub feed: &var stream.Stream
+}
+
+Agent : Self {
+    fn trade(self: Self, wire: &var port.Wire, item: rest.Request, sink: rest.Sink) -> rest.Reply {
+        let target = sink
+        self.agent.exchange(wire, item, &var target)
+    }
+    fn chase(self: Self, wire: &var port.Wire, item: rest.Request, sink: rest.Sink) -> rest.Reply {
+        let target = sink
+        self.agent.follow(wire, item, &var target)
+    }
+    pub fn exchange(self: Self, live: &var session.Session, item: rest.Request, output: &var [u8]) -> rest.Reply {
+        self.trade(&var live.wire, item, rest.Sink { pool: &var live.pool, output })
+    }
+    pub fn follow(self: Self, live: &var session.Session, item: rest.Request, output: &var [u8]) -> rest.Reply {
+        self.chase(&var live.wire, item, rest.Sink { pool: &var live.pool, output })
+    }
+}
+
+Stream : Self {
+    pub fn open(self: Self, live: &var session.Session, item: rest.Request) -> stream.Frame {
+        self.feed.open(&var live.pool, &var live.wire, item)
+    }
+    pub fn next(self: Self, live: &var session.Session, due: u64) -> stream.Frame {
+        self.feed.next(&var live.pool, &var live.wire, due)
+    }
+}

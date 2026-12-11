@@ -1,0 +1,157 @@
+import wangluo.name.text
+import wangluo.object.{mark, stamp}
+
+enum Scale: u64 {
+    ceiling = 18446744073709551615
+    day = 86400
+    hour = 3600
+    minute = 60
+    shift = 719468
+    cycle = 146097
+    four = 1460
+    age = 36524
+    bound = 146096
+    common = 365
+    long = 400
+    span = 153
+    five = 5
+    two = 2
+    split = 10
+    nine = 9
+    three = 3
+    base = 100
+    leap = 4
+    max = 9999
+}
+
+Scale : Copy {}
+
+pub enum Error: u8 {
+    none = 0
+    invalid = 1
+    resolve = 2
+    connect = 3
+    expired = 4
+    closed = 5
+    secure = 6
+    wire = 7
+    event = 8
+    object = 9
+    redirect = 10
+    space = 11
+    entropy = 12
+    clock = 13
+}
+
+Error : Copy {}
+
+pub struct Address {
+    pub host: text.Host
+    pub port: u16
+}
+
+Address : Copy {}
+
+pub struct Outcome {
+    pub count: usize
+    pub error: u8
+}
+
+Outcome : Copy {}
+
+pub view Query {
+    pub peer: Address
+    pub stream: bool
+    pub request: &[u8]
+    pub due: u64
+}
+
+Query : Copy {}
+
+pub interface Wire {
+    fn connect(self: &var Self, target: Address, due: u64) -> u8
+    fn read(self: &var Self, target: &var [u8], due: u64) -> Outcome
+    fn write(self: &var Self, source: &[u8], due: u64) -> Outcome
+    fn shut(self: &var Self)
+}
+
+pub interface Packet {
+    fn exchange(self: &var Self, query: Query, reply: &var [u8]) -> Outcome
+}
+
+pub interface Meter {
+    fn wall(self: &var Self) -> Option<u64>
+    fn steady(self: &var Self) -> Option<u64>
+    fn fill(self: &var Self, target: &var [u8]) -> bool
+}
+
+pub fn good(count: usize) -> Outcome {
+    Outcome { count, error: Error.none.raw() }
+}
+
+pub fn fail(error: u8) -> Outcome {
+    Outcome { count: 0, error }
+}
+
+pub fn flag(flags: u8, bit: u8, on: bool) -> u8 {
+    const all: u8 = 255
+    early on => flags | bit
+    flags & (all - bit)
+}
+
+pub fn due(meter: &var Meter, budget: u64) -> Option<u64> {
+    early budget == 0 => Option.some(0)
+    const now = meter.steady()?
+    early Scale.ceiling.raw() - now < budget => Option.some(Scale.ceiling.raw())
+    Option.some(now + budget)
+}
+
+pub fn expired(meter: &var Meter, limit: u64) -> bool {
+    early limit == 0 => false
+    switch meter.steady() {
+        Option.some(now) => now >= limit
+        Option.none => true
+    }
+}
+
+fn month(part: u64) -> u64 {
+    early part < Scale.split.raw() => part + Scale.three.raw()
+    part - Scale.nine.raw()
+}
+
+fn adjust(year: u64, value: u64) -> u64 {
+    early value <= Scale.two.raw() => year + 1
+    year
+}
+
+pub fn epoch(seconds: u64) -> Option<mark.Stamp> {
+    const days = seconds / Scale.day.raw()
+    const rest = seconds % Scale.day.raw()
+    const total = days + Scale.shift.raw()
+    const group = total / Scale.cycle.raw()
+    const offset = total - group * Scale.cycle.raw()
+    const count = (offset - offset / Scale.four.raw() + offset / Scale.age.raw() - offset / Scale.bound.raw()) / Scale.common.raw()
+    const base = count + group * Scale.long.raw()
+    const day = offset - (Scale.common.raw() * count + count / Scale.leap.raw() - count / Scale.base.raw())
+    const part = (Scale.five.raw() * day + Scale.two.raw()) / Scale.span.raw()
+    const date = day - (Scale.span.raw() * part + Scale.two.raw()) / Scale.five.raw() + 1
+    const value = month(part)
+    const year = adjust(base, value)
+    early year > Scale.max.raw() => Option.none
+    const built = mark.Stamp {
+        year: year.as<u16>(),
+        month: value.as<u8>(),
+        day: date.as<u8>(),
+        hour: (rest / Scale.hour.raw()).as<u8>(),
+        minute: ((rest % Scale.hour.raw()) / Scale.minute.raw()).as<u8>(),
+        unit: (rest % Scale.minute.raw()).as<u8>(),
+    }
+    early !stamp.check(built) => Option.none
+    Option.some(built)
+}
+
+pub fn clock(meter: &var Meter, output: &var [u8]) -> Option<usize> {
+    const now = meter.wall()?
+    const date = epoch(now)?
+    stamp.format(date, output)
+}
