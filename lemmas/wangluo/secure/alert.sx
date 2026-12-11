@@ -1,0 +1,216 @@
+pub enum Version: u16 {
+    floor = 0x0301
+    prior = 0x0303
+    modern = 0x0304
+}
+
+Version : Copy {}
+
+pub enum Size: u16 {
+    vector = 12
+    tag = 16
+    hash = 32
+    extra = 256
+    maximum = 16384
+    ceiling = 16640
+}
+
+Size : Copy {}
+
+pub enum Group: u16 {
+    curve = 0x001d
+}
+
+Group : Copy {}
+
+pub enum Grade: u8 {
+    soft = 1
+    hard = 2
+}
+
+Grade : Copy {}
+
+pub fn retry(data: &[u8]) -> bool {
+    const mark: [u8; 32] = [0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c]
+    same(data, &mark)
+}
+
+pub fn guard(data: &[u8]) -> bool {
+    const newer: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
+    const older: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00]
+    early data.len() != 32 => false
+    const tail = &data[24..32]
+    same(tail, &newer) || same(tail, &older)
+}
+
+pub enum Suite: u16 {
+    block = 0x1301
+    stream = 0x1303
+}
+
+Suite : Copy {}
+
+pub enum Scheme: u16 {
+    prime = 0x0403
+    salt = 0x0804
+    wide = 0x0806
+    twist = 0x0807
+    strict = 0x0809
+    deep = 0x080b
+}
+
+Scheme : Copy {}
+
+pub enum Kind: u8 {
+    change = 20
+    alert = 21
+    hand = 22
+    data = 23
+}
+
+Kind : Copy {}
+
+pub enum Form: u8 {
+    client = 1
+    server = 2
+    ticket = 4
+    sealed = 8
+    paper = 11
+    verify = 15
+    done = 20
+    update = 24
+    digest = 254
+}
+
+Form : Copy {}
+
+pub enum Field: u16 {
+    name = 0
+    groups = 10
+    schemes = 13
+    protocol = 16
+    shared = 41
+    versions = 43
+    token = 44
+    modes = 45
+    share = 51
+}
+
+Field : Copy {}
+
+pub enum Code: u8 {
+    close = 0
+    wrong = 10
+    record = 20
+    large = 22
+    hand = 40
+    paper = 42
+    stale = 45
+    fault = 47
+    issuer = 48
+    decode = 50
+    broken = 51
+    version = 70
+    inner = 80
+    missing = 109
+    refused = 110
+    unknown = 112
+    protocol = 120
+    none = 255
+}
+
+Code : Copy {}
+
+pub enum Level: u8 {
+    initial = 0
+    early = 1
+    hand = 2
+    live = 3
+}
+
+Level : Copy {}
+
+pub enum Stage: u8 {
+    idle = 0
+    offer = 1
+    retry = 2
+    sealed = 3
+    paper = 4
+    verify = 5
+    done = 6
+    ready = 7
+    closed = 8
+    failed = 9
+}
+
+Stage : Copy {}
+
+pub fn wipe(data: &var [u8]) {
+    for index in 0..data.len() {
+        data[index] = 0
+    }
+}
+
+pub fn copy(source: &[u8], target: &var [u8]) {
+    for index in 0..source.len() {
+        target[index] = source[index]
+    }
+}
+
+pub fn same(left: &[u8], right: &[u8]) -> bool {
+    early left.len() != right.len() => false
+    let diff: u8 = 0
+    for index in 0..left.len() {
+        diff = diff | (left[index] ^ right[index])
+    }
+    diff == 0
+}
+
+pub fn load(data: &[u8], offset: usize) -> u16 {
+    const high = data[offset].into<u16>() << 8
+    const low = data[offset + 1].into<u16>()
+    high | low
+}
+
+pub fn triple(data: &[u8], offset: usize) -> usize {
+    const first = data[offset].into<usize>() << 16
+    const second = data[offset + 1].into<usize>() << 8
+    const third = data[offset + 2].into<usize>()
+    first | second | third
+}
+
+pub fn quad(data: &[u8]) -> u32 {
+    let value: u32 = 0
+    for index in 0..4 {
+        value = (value << 8) | data[index].into<u32>()
+    }
+    value
+}
+
+pub fn store(value: u16, target: &var [u8], offset: usize) {
+    target[offset] = ((value >> 8) & 0xff).as<u8>()
+    target[offset + 1] = (value & 0xff).as<u8>()
+}
+
+pub fn write(value: usize, target: &var [u8], offset: usize) {
+    target[offset] = ((value >> 16) & 0xff).as<u8>()
+    target[offset + 1] = ((value >> 8) & 0xff).as<u8>()
+    target[offset + 2] = (value & 0xff).as<u8>()
+}
+
+pub fn put(value: u32, target: &var [u8]) {
+    for index in 0..4 {
+        const shift = (3 - index) * 8
+        target[index] = ((value >> shift.as<u32>()) & 0xff).as<u8>()
+    }
+}
+
+pub fn supported(suite: u16) -> bool {
+    suite == Suite.block.raw() || suite == Suite.stream.raw()
+}
+
+pub fn width(suite: u16) -> usize {
+    early suite == Suite.block.raw() => 16
+    early suite == Suite.stream.raw() => 32
+    0
+}

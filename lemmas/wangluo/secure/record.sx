@@ -1,0 +1,140 @@
+import wangluo.secure.{alert, cipher}
+
+pub const size: usize = 5
+
+pub struct Frame {
+    pub kind: u8
+    pub version: u16
+    pub length: usize
+    pub offset: usize
+    pub alert: u8
+    pub status: u8
+}
+
+Frame : Copy {}
+
+pub enum State: u8 {
+    more = 0
+    ready = 1
+    error = 2
+}
+
+State : Copy {}
+
+fn reject(code: u8) -> Frame {
+    Frame {
+        kind: 0,
+        version: 0,
+        length: 0,
+        offset: 0,
+        alert: code,
+        status: State.error.raw(),
+    }
+}
+
+fn known(kind: u8) -> bool {
+    early kind == alert.Kind.change.raw() || kind == alert.Kind.alert.raw() => true
+    kind == alert.Kind.hand.raw() || kind == alert.Kind.data.raw()
+}
+
+pub fn scan(data: &[u8]) -> Frame {
+    early data.len() < size => Frame {
+        kind: 0,
+        version: 0,
+        length: 0,
+        offset: 0,
+        alert: alert.Code.none.raw(),
+        status: State.more.raw(),
+    }
+    const kind = data[0]
+    const version = alert.load(data, 1)
+    const length = alert.load(data, 3).into<usize>()
+    early !known(kind) => reject(alert.Code.wrong.raw())
+    const major = (version >> 8) & 0xff
+    const minor = version & 0xff
+    early major != 3 || minor > 3 => reject(alert.Code.version.raw())
+    const sealed = kind == alert.Kind.data.raw()
+    early sealed && length > alert.Size.ceiling.raw().into<usize>() => reject(alert.Code.large.raw())
+    early !sealed && length > alert.Size.maximum.raw().into<usize>() => reject(alert.Code.large.raw())
+    early !sealed && length == 0 => reject(alert.Code.wrong.raw())
+    early data.len() < size + length => Frame {
+        kind,
+        version,
+        length,
+        offset: size,
+        alert: alert.Code.none.raw(),
+        status: State.more.raw(),
+    }
+    Frame {
+        kind,
+        version,
+        length,
+        offset: size,
+        alert: alert.Code.none.raw(),
+        status: State.ready.raw(),
+    }
+}
+
+pub struct Notice {
+    pub level: u8
+    pub code: u8
+}
+
+Notice : Copy {}
+
+pub fn plain(kind: u8, version: u16, body: &[u8], output: &var [u8]) -> usize {
+    early body.len() > alert.Size.maximum.raw().into<usize>() || output.len() < size + body.len() => 0
+    output[0] = kind
+    alert.store(version, output, 1)
+    alert.store(body.len().as<u16>(), output, 3)
+    alert.copy(body, &var output[size..size + body.len()])
+    size + body.len()
+}
+
+pub fn warn(notice: Notice, output: &var [u8]) -> usize {
+    const body: [u8; 2] = [notice.level, notice.code]
+    plain(alert.Kind.alert.raw(), alert.Version.prior.raw(), &body, output)
+}
+
+pub fn notify(key: &var cipher.Key, notice: Notice, clear: bool, output: &var [u8]) -> usize {
+    const body: [u8; 2] = [notice.level, notice.code]
+    early !key.ready() && clear => plain(alert.Kind.alert.raw(), alert.Version.prior.raw(), &body, output)
+    early !key.ready() => 0
+    const outcome = key.seal(alert.Kind.alert.raw(), &body, output)
+    early !outcome.valid => 0
+    outcome.length
+}
+
+pub fn bind(suite: u16, secret: &[u8], key: &var cipher.Key) -> bool {
+    key.apply(suite, secret)
+}
+
+pub fn protect(kind: u8, data: &[u8], output: &var [u8], key: &var cipher.Key) -> cipher.Outcome {
+    key.seal(kind, data, output)
+}
+
+pub view Wire {
+    pub bytes: &[u8]
+}
+
+Wire : Copy {}
+
+pub fn unpack(wire: Wire, length: usize, output: &var [u8], key: &var cipher.Key) -> cipher.Outcome {
+    key.open(&wire.bytes[..size], &wire.bytes[size..size + length], output)
+}
+
+pub fn ready(key: &cipher.Key) -> bool {
+    key.ready()
+}
+
+pub fn count(key: &cipher.Key) -> u64 {
+    key.count()
+}
+
+pub fn shift(data: &var [u8], offset: usize) {
+    const rest = data.len() - offset
+    for index in 0..rest {
+        data[index] = data[offset + index]
+    }
+    alert.wipe(&var data[rest..])
+}

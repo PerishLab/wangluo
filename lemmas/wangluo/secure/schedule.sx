@@ -1,0 +1,279 @@
+import enigma.{derive, hash, tag}
+import wangluo.secure.alert
+
+const cap: usize = 320
+const bound: usize = 249
+const dead: u8 = 0xff
+
+pub view Seed {
+    pub bytes: &[u8]
+}
+
+Seed : Copy {}
+
+pub struct Material {
+    pub key: [u8; 32]
+    pub vector: [u8; 12]
+    pub mask: [u8; 32]
+    pub width: usize
+    pub valid: bool
+}
+
+Material : Copy {}
+
+pub struct Secrets {
+    pub client: [u8; 32]
+    pub server: [u8; 32]
+    pub level: u8
+    pub suite: u16
+    pub ready: bool
+}
+
+Secrets : Copy {}
+
+pub struct Schedule {
+    current: [u8; 32]
+    client: [u8; 32]
+    server: [u8; 32]
+    token: [u8; 32]
+    resume: [u8; 32]
+    level: u8
+}
+
+fn extract(material: &[u8]) -> [u8; 32] {
+    const zeros: [u8; 32] = [0; 32]
+    early material.len() == 0 => derive.Small.extract(&zeros, &zeros).bytes()
+    derive.Small.extract(&zeros, material).bytes()
+}
+
+pub fn empty() -> [u8; 32] {
+    const none: [u8; 0] = []
+    hash.digest(&none)
+}
+
+Seed : Self {
+    pub fn from(bytes: &[u8]) -> Seed {
+        Seed { bytes }
+    }
+    pub fn expand(self: Self, label: &[u8], context: &[u8], output: &var [u8]) -> bool {
+        const prefix: [u8; 6] = [116, 108, 115, 49, 51, 32]
+        early self.bytes.len() != alert.Size.hash.raw().into<usize>() => false
+        early label.len() > bound || context.len() > 255 || output.len() > 65535 => false
+        const total = 2 + 1 + prefix.len() + label.len() + 1 + context.len()
+        early total > cap => false
+        let info: [u8; 320] = [0; 320]
+        alert.store(output.len().as<u16>(), &var info, 0)
+        info[2] = (prefix.len() + label.len()).as<u8>()
+        alert.copy(&prefix, &var info[3..3 + prefix.len()])
+        const start = 3 + prefix.len()
+        alert.copy(label, &var info[start..start + label.len()])
+        const mark = start + label.len()
+        info[mark] = context.len().as<u8>()
+        alert.copy(context, &var info[mark + 1..mark + 1 + context.len()])
+        const state = derive.Small.from(self.bytes)
+        state.expand(&info[..total], output)
+    }
+    pub fn label(self: Self, name: &[u8], context: &[u8]) -> [u8; 32] {
+        let output: [u8; 32] = [0; 32]
+        const done = self.expand(name, context, &var output)
+        early !done => [0; 32]
+        output
+    }
+    pub fn verify(self: Self, digest: &[u8]) -> [u8; 32] {
+        const finished: [u8; 8] = [102, 105, 110, 105, 115, 104, 101, 100]
+        let base: [u8; 32] = [0; 32]
+        const none: [u8; 0] = []
+        const done = self.expand(&finished, &none, &var base)
+        early !done => [0; 32]
+        const code = tag.short(&base, digest)
+        alert.wipe(&var base)
+        code
+    }
+    pub fn ticket(self: Self, nonce: &[u8]) -> [u8; 32] {
+        const resume: [u8; 10] = [114, 101, 115, 117, 109, 112, 116, 105, 111, 110]
+        let output: [u8; 32] = [0; 32]
+        const done = self.expand(&resume, nonce, &var output)
+        early !done => [0; 32]
+        output
+    }
+    pub fn live(self: Self, suite: u16) -> Material {
+        const key: [u8; 3] = [107, 101, 121]
+        const vector: [u8; 2] = [105, 118]
+        const width = alert.width(suite)
+        let raw: [u8; 32] = [0; 32]
+        let nonce: [u8; 12] = [0; 12]
+        const none: [u8; 0] = []
+        early width == 0 => Material { key: raw, vector: nonce, mask: [0; 32], width: 0, valid: false }
+        const one = self.expand(&key, &none, &var raw[..width])
+        const two = self.expand(&vector, &none, &var nonce)
+        Material { key: raw, vector: nonce, mask: [0; 32], width, valid: one && two }
+    }
+    pub fn packet(self: Self, suite: u16) -> Material {
+        const secret: [u8; 8] = [113, 117, 105, 99, 32, 107, 101, 121]
+        const salt: [u8; 7] = [113, 117, 105, 99, 32, 105, 118]
+        const mask: [u8; 7] = [113, 117, 105, 99, 32, 104, 112]
+        const width = alert.width(suite)
+        let raw: [u8; 32] = [0; 32]
+        let nonce: [u8; 12] = [0; 12]
+        let guard: [u8; 32] = [0; 32]
+        const none: [u8; 0] = []
+        early width == 0 => Material { key: raw, vector: nonce, mask: guard, width: 0, valid: false }
+        const one = self.expand(&secret, &none, &var raw[..width])
+        const two = self.expand(&salt, &none, &var nonce)
+        const three = self.expand(&mask, &none, &var guard[..width])
+        Material { key: raw, vector: nonce, mask: guard, width, valid: one && two && three }
+    }
+}
+
+fn sign(current: &[u8], label: &[u8], digest: &[u8]) -> [u8; 32] {
+    const blank = empty()
+    let key = Seed.from(current).label(label, &blank)
+    const tag = Seed.from(&key).verify(digest)
+    alert.wipe(&var key)
+    tag
+}
+
+Schedule : Self {
+    pub fn start(material: &[u8]) -> Schedule {
+        Schedule {
+            current: extract(material),
+            client: [0; 32],
+            server: [0; 32],
+            token: [0; 32],
+            resume: [0; 32],
+            level: alert.Level.initial.raw(),
+        }
+    }
+    pub fn reset(self: &var Self) {
+        early self.level == dead
+        const none: [u8; 0] = []
+        const fresh = extract(&none)
+        alert.copy(&fresh, &var self.current)
+        alert.wipe(&var self.client)
+        alert.wipe(&var self.server)
+        alert.wipe(&var self.token)
+        alert.wipe(&var self.resume)
+        self.level = alert.Level.initial.raw()
+    }
+    pub fn clear(self: &var Self) {
+        early self.level != alert.Level.early.raw()
+        alert.wipe(&var self.client)
+        self.level = alert.Level.initial.raw()
+    }
+    pub fn binder(self: &Self, external: bool, digest: &[u8]) -> [u8; 32] {
+        const resume: [u8; 10] = [114, 101, 115, 32, 98, 105, 110, 100, 101, 114]
+        const outer: [u8; 10] = [101, 120, 116, 32, 98, 105, 110, 100, 101, 114]
+        early external => sign(&self.current, &outer, digest)
+        sign(&self.current, &resume, digest)
+    }
+    pub fn early(self: &var Self, digest: &[u8]) -> bool {
+        const zero: [u8; 11] = [99, 32, 101, 32, 116, 114, 97, 102, 102, 105, 99]
+        early self.level != alert.Level.initial.raw() => false
+        const value = Seed.from(&self.current).label(&zero, digest)
+        alert.copy(&value, &var self.client)
+        self.level = alert.Level.early.raw()
+        true
+    }
+    pub fn hand(self: &var Self, shared: &[u8], digest: &[u8]) -> bool {
+        const derived: [u8; 7] = [100, 101, 114, 105, 118, 101, 100]
+        const first: [u8; 12] = [99, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99]
+        const second: [u8; 12] = [115, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99]
+        early self.level != alert.Level.initial.raw() && self.level != alert.Level.early.raw() => false
+        const blank = empty()
+        let next = Seed.from(&self.current).label(&derived, &blank)
+        const state = derive.Small.extract(&next, shared)
+        alert.wipe(&var next)
+        let current = state.bytes()
+        alert.copy(&current, &var self.current)
+        const client = Seed.from(&current).label(&first, digest)
+        const server = Seed.from(&current).label(&second, digest)
+        alert.wipe(&var current)
+        alert.copy(&client, &var self.client)
+        alert.copy(&server, &var self.server)
+        self.level = alert.Level.hand.raw()
+        true
+    }
+    pub fn master(self: &var Self, digest: &[u8]) -> bool {
+        const derived: [u8; 7] = [100, 101, 114, 105, 118, 101, 100]
+        const third: [u8; 12] = [99, 32, 97, 112, 32, 116, 114, 97, 102, 102, 105, 99]
+        const fourth: [u8; 12] = [115, 32, 97, 112, 32, 116, 114, 97, 102, 102, 105, 99]
+        const outer: [u8; 10] = [101, 120, 112, 32, 109, 97, 115, 116, 101, 114]
+        early self.level != alert.Level.hand.raw() => false
+        const blank = empty()
+        const zeros: [u8; 32] = [0; 32]
+        let next = Seed.from(&self.current).label(&derived, &blank)
+        const state = derive.Small.extract(&next, &zeros)
+        alert.wipe(&var next)
+        let current = state.bytes()
+        alert.copy(&current, &var self.current)
+        const client = Seed.from(&current).label(&third, digest)
+        const server = Seed.from(&current).label(&fourth, digest)
+        const token = Seed.from(&current).label(&outer, digest)
+        alert.wipe(&var current)
+        alert.copy(&client, &var self.client)
+        alert.copy(&server, &var self.server)
+        alert.copy(&token, &var self.token)
+        self.level = alert.Level.live.raw()
+        true
+    }
+    pub fn finish(self: &var Self, digest: &[u8]) -> bool {
+        const master: [u8; 10] = [114, 101, 115, 32, 109, 97, 115, 116, 101, 114]
+        early self.level != alert.Level.live.raw() => false
+        const value = Seed.from(&self.current).label(&master, digest)
+        alert.copy(&value, &var self.resume)
+        true
+    }
+    pub fn step(self: &var Self, sender: bool) {
+        const shift: [u8; 11] = [116, 114, 97, 102, 102, 105, 99, 32, 117, 112, 100]
+        const none: [u8; 0] = []
+        early sender => self.roll(&shift, &none)
+        const next = Seed.from(&self.server).label(&shift, &none)
+        alert.copy(&next, &var self.server)
+    }
+    fn roll(self: &var Self, shift: &[u8], none: &[u8]) {
+        const next = Seed.from(&self.client).label(shift, none)
+        alert.copy(&next, &var self.client)
+    }
+    pub fn advance(self: &var Self, sender: bool) -> [u8; 32] {
+        self.step(sender)
+        self.pick(sender)
+    }
+    pub fn secrets(self: &Self, suite: u16) -> Secrets {
+        const level = self.stage()
+        Secrets {
+            client: self.client,
+            server: self.server,
+            level,
+            suite,
+            ready: level != alert.Level.initial.raw(),
+        }
+    }
+    pub fn client(self: &Self) -> [u8; 32] {
+        self.client
+    }
+    pub fn server(self: &Self) -> [u8; 32] {
+        self.server
+    }
+    pub fn pick(self: &Self, sender: bool) -> [u8; 32] {
+        early sender => self.client
+        self.server
+    }
+    pub fn token(self: &Self) -> [u8; 32] {
+        self.token
+    }
+    pub fn resume(self: &Self) -> [u8; 32] {
+        self.resume
+    }
+    pub fn stage(self: &Self) -> u8 {
+        early self.level == dead => alert.Level.initial.raw()
+        self.level
+    }
+    pub fn wipe(self: &var Self) {
+        alert.wipe(&var self.current)
+        alert.wipe(&var self.client)
+        alert.wipe(&var self.server)
+        alert.wipe(&var self.token)
+        alert.wipe(&var self.resume)
+        self.level = dead
+    }
+}

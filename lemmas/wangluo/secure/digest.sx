@@ -1,0 +1,78 @@
+import enigma.hash
+import wangluo.secure.alert
+
+const room: usize = 65536
+const zero: u8 = 0
+const dirty: u8 = 1
+const folded: u8 = 2
+const dead: u8 = 4
+const empty: [u8; 32] = [0; 32]
+
+pub struct Digest {
+    buffer: List<u8>
+    used: usize
+    last: [u8; 32]
+    flags: u8
+}
+
+Digest : Self {
+    pub fn start() -> Digest {
+        Digest {
+            buffer: List.filled(room, zero),
+            used: 0,
+            last: empty,
+            flags: dirty,
+        }
+    }
+    pub fn again(self: &Self) -> bool {
+        (self.flags & folded) != 0
+    }
+    fn fail(self: &var Self) -> bool {
+        self.flags = dead
+        false
+    }
+    pub fn update(self: &var Self, data: &[u8]) -> bool {
+        early (self.flags & dead) != 0 => false
+        early data.len() == 0 => true
+        early self.used + data.len() > self.buffer.len() => self.fail()
+        alert.copy(data, &var self.buffer[self.used..self.used + data.len()])
+        self.used += data.len()
+        self.flags = self.flags | dirty
+        true
+    }
+    pub fn current(self: &var Self) -> Option<[u8; 32]> {
+        early (self.flags & dead) != 0 => Option.none
+        early (self.flags & dirty) == 0 => Option.some(self.last)
+        self.flags = self.flags & (dirty ^ 0xff)
+        const value = hash.digest(&self.buffer[..self.used])
+        alert.copy(&value, &var self.last)
+        Option.some(value)
+    }
+    pub fn peek(self: &Self, extra: &[u8]) -> Option<[u8; 32]> {
+        early (self.flags & dead) != 0 => Option.none
+        let state = hash.Hash.start()
+        state.update(&self.buffer[..self.used])
+        state.update(extra)
+        Option.some(state.finish())
+    }
+    pub fn pivot(self: &var Self) -> bool {
+        early (self.flags & (folded | dead)) != 0 => false
+        const prior = switch self.current() {
+            Option.some(found) => found
+            Option.none => empty
+        }
+        early (self.flags & dead) != 0 => false
+        const head: [u8; 4] = [alert.Form.digest.raw(), 0, 0, alert.Size.hash.raw().as<u8>()]
+        alert.copy(&head, &var self.buffer[..4])
+        alert.copy(&prior, &var self.buffer[4..36])
+        self.used = 36
+        self.flags = folded | dirty
+        true
+    }
+    pub fn wipe(self: &var Self) {
+        alert.wipe(&var self.buffer[..self.used])
+        alert.wipe(&var self.last)
+        self.used = 0
+        self.flags = dead
+    }
+}

@@ -1,0 +1,305 @@
+import enigma.curve.exchange
+import wangluo.secure.{alert, digest, message, offer, schedule, state}
+import wangluo.trust.{chain, frame}
+
+const empty: [u8; 32] = [0; 32]
+const blank: [u8; 64] = [0; 64]
+const none: [u8; 0] = []
+const zero: u8 = 0
+const room: usize = 8192
+
+struct Meta {
+    stage: u8
+    suite: u16
+    flags: u8
+    count: usize
+    length: usize
+    alert: u8
+}
+
+struct Store {
+    secret: [u8; 32]
+    nonce: [u8; 32]
+    session: [u8; 32]
+    protocol: [u8; 64]
+    resume: [u8; 32]
+    age: u32
+}
+
+struct Vault {
+    data: List<u8>
+    host: usize
+    offer: usize
+    ticket: usize
+    shift: u32
+    ready: u8
+}
+
+pub struct Engine {
+    meta: Meta
+    store: Store
+    vault: Vault
+    schedule: schedule.Schedule
+    digest: digest.Digest
+    peer: message.Peer
+}
+
+Engine : Self {
+    fn build(material: &[u8], suite: u16, flags: u8) -> Engine {
+        Engine {
+            meta: Meta { stage: alert.Stage.idle.raw(), suite, flags, count: 0, length: 0, alert: alert.Code.none.raw() },
+            store: Store { secret: empty, nonce: empty, session: empty, protocol: blank, resume: empty, age: 0 },
+            vault: Vault { data: List.filled(room, zero), host: 0, offer: 0, ticket: 0, shift: 0, ready: 0 },
+            schedule: schedule.Schedule.start(material),
+            digest: digest.Digest.start(),
+            peer: message.Peer.idle(0),
+        }
+    }
+    pub fn create() -> Engine {
+        Engine.build(&none, 0, 0)
+    }
+    pub fn resume(grant: state.Grant) -> Engine {
+        const good = grant.secret.len() == 32 && grant.label.len() > 0 && grant.label.len() <= 256
+        early !good || !alert.supported(grant.suite) => Engine.build(&none, 0, 64)
+        let core = Engine.build(grant.secret, grant.suite, 8 | state.bit(grant.external, 32))
+        grant.pack(&var core.vault.data[..room])
+        core
+    }
+    pub fn wipe(self: &var Self) {
+        alert.wipe(&var self.store.secret)
+        alert.wipe(&var self.store.nonce)
+        alert.wipe(&var self.store.session)
+        alert.wipe(&var self.store.resume)
+        self.store.age = 0
+        alert.wipe(&var self.vault.data[..776 + self.vault.ticket])
+        self.vault.host = 0
+        self.vault.offer = 0
+        self.vault.ticket = 0
+        self.vault.shift = 0
+        self.vault.ready = 0
+        state.clean(&var self.schedule, &var self.digest, &var self.peer)
+    }
+    pub fn fail(self: &var Self, code: u8) -> state.Step {
+        self.wipe()
+        self.meta.stage = alert.Stage.failed.raw()
+        self.meta.alert = code
+        state.Step { written: 0, level: alert.Level.initial.raw(), event: state.Event.none.raw(), alert: code, stage: self.meta.stage }
+    }
+    pub fn close(self: &var Self) {
+        self.wipe()
+        early self.meta.stage == alert.Stage.failed.raw()
+        self.meta.stage = alert.Stage.closed.raw()
+    }
+    fn early(self: &var Self) -> bool {
+        early (self.meta.flags & 8) == 0 => true
+        let hash: [u8; 32] = empty
+        early !state.read(&var self.digest, &var hash) => false
+        state.derive(&hash, 0, &var self.schedule)
+    }
+    fn bind(self: &Self, size: usize, output: &var [u8]) -> usize {
+        early size == 0 || (self.meta.flags & 8) == 0 => size
+        const total = state.Entry { data: &self.vault.data[..room], size }.stamp(output)
+        early total == 0 => 0
+        let hash: [u8; 32] = empty
+        early !state.peek(&output[..total - 35], &self.digest, &var hash) => 0
+        const tag = state.binder((self.meta.flags & 32) != 0, &hash, &self.schedule)
+        alert.copy(&tag, &var output[total - 32..total])
+        total
+    }
+    pub fn begin(self: &var Self, input: offer.Input, share: bool, output: &var [u8]) -> state.Step {
+        early self.meta.stage != alert.Stage.idle.raw() => self.fail(alert.Code.wrong.raw())
+        early (self.meta.flags & 64) != 0 => self.fail(alert.Code.inner.raw())
+        early input.nonce.len() != 32 || input.secret.len() != 32 || input.session.len() > 32 => self.fail(alert.Code.inner.raw())
+        early input.host.len() > 255 || input.protocol.len() > 255 => self.fail(alert.Code.inner.raw())
+        const size = self.bind(offer.build(input, share, output), output)
+        early size == 0 => self.fail(alert.Code.inner.raw())
+        alert.copy(input.secret, &var self.store.secret)
+        alert.copy(input.nonce, &var self.store.nonce)
+        alert.copy(input.session, &var self.store.session[..input.session.len()])
+        alert.copy(input.host, &var self.vault.data[..input.host.len()])
+        alert.copy(input.protocol, &var self.vault.data[256..256 + input.protocol.len()])
+        self.vault.host = input.host.len()
+        self.vault.offer = input.protocol.len()
+        self.meta.count = input.session.len()
+        self.meta.flags = (self.meta.flags & 40) | state.bit(offer.domain(input.host), 1) | state.bit(share, 2)
+        early !state.feed(&output[..size], &var self.digest) => self.fail(alert.Code.inner.raw())
+        early !self.early() => self.fail(alert.Code.inner.raw())
+        self.meta.stage = alert.Stage.offer.raw()
+        state.outcome(size, state.level(&self.schedule), state.Event.none.raw(), self.meta.stage)
+    }
+    fn retry(self: &var Self, reply: offer.Reply, output: &var [u8]) -> state.Step {
+        early !state.derive(&empty, 5, &var self.schedule) => self.fail(alert.Code.inner.raw())
+        const plan = offer.Input { host: &self.vault.data[..self.vault.host], protocol: &self.vault.data[256..256 + self.vault.offer], nonce: &self.store.nonce, secret: &self.store.secret, session: &self.store.session[..self.meta.count], token: &reply.token[..reply.count] }
+        const size = self.bind(offer.build(plan, true, output), output)
+        early size == 0 => self.fail(alert.Code.inner.raw())
+        early !state.feed(&output[..size], &var self.digest) => self.fail(alert.Code.inner.raw())
+        self.meta.suite = reply.suite
+        self.meta.flags = self.meta.flags | 6
+        self.meta.stage = alert.Stage.retry.raw()
+        state.outcome(size, state.level(&self.schedule), state.Event.retry.raw(), self.meta.stage)
+    }
+    fn agree(self: &var Self, raw: &[u8], reply: offer.Reply) -> state.Step {
+        early (self.meta.flags & 4) != 0 && reply.suite != self.meta.suite => self.fail(alert.Code.fault.raw())
+        const offered = (self.meta.flags & 8) != 0
+        const resumed = (reply.flags & offer.Flag.resume.raw()) != 0
+        early resumed && !offered => self.fail(alert.Code.refused.raw())
+        state.reset(offered && !resumed, &var self.schedule)
+        let shared: [u8; 32] = empty
+        const agreed = exchange.agree(&self.store.secret, &reply.share, &var shared)
+        alert.wipe(&var self.store.secret)
+        early !agreed => self.fail(alert.Code.fault.raw())
+        early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
+        let hash: [u8; 32] = empty
+        const got = state.read(&var self.digest, &var hash)
+        const derived = got && state.hand(&shared, &hash, &var self.schedule)
+        alert.wipe(&var shared)
+        early !derived => self.fail(alert.Code.inner.raw())
+        self.meta.flags = self.meta.flags | state.bit(resumed, 16)
+        self.meta.suite = reply.suite
+        self.meta.stage = alert.Stage.sealed.raw()
+        state.outcome(0, alert.Level.hand.raw(), state.Event.hand.raw(), self.meta.stage)
+    }
+    fn server(self: &var Self, raw: &[u8], output: &var [u8]) -> state.Step {
+        const reply = offer.parse(&raw[4..], &self.store.session[..self.meta.count], (self.meta.flags & 2) != 0)
+        early reply.alert != alert.Code.none.raw() => self.fail(reply.alert)
+        early (reply.flags & offer.Flag.retry.raw()) == 0 => self.agree(raw, reply)
+        early (self.meta.flags & 4) != 0 => self.fail(alert.Code.wrong.raw())
+        early !state.flip(&var self.digest) => self.fail(alert.Code.inner.raw())
+        early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
+        self.retry(reply, output)
+    }
+    fn sealed(self: &var Self, raw: &[u8]) -> state.Step {
+        const detail = message.sealed(&raw[4..], (self.meta.flags & 1) != 0, &self.vault.data[256..256 + self.vault.offer])
+        early !detail.valid => self.fail(detail.alert)
+        alert.copy(&detail.protocol[..detail.length], &var self.store.protocol[..detail.length])
+        self.meta.length = detail.length
+        early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
+        self.meta.stage = state.stage((self.meta.flags & 16) != 0)
+        state.outcome(0, state.level(&self.schedule), state.Event.none.raw(), self.meta.stage)
+    }
+    fn papers(self: &var Self, raw: &[u8], policy: state.Policy) -> state.Step {
+        const bound = &self.vault.data[..self.vault.host]
+        early bound.len() > 0 && !alert.same(bound, policy.host) => self.fail(alert.Code.fault.raw())
+        const zero = frame.Span { start: 0, end: 0 }
+        let spans: [frame.Span; 16] = [zero; 16]
+        const body = &raw[4..]
+        const list = message.papers(body, &var spans)
+        early !list.valid => self.fail(list.alert)
+        const leaf = &body[spans[0].start..spans[0].end]
+        const request = chain.Request { leaf, extra: chain.Bundle { data: body, spans: &spans[1..list.count] }, roots: policy.roots, host: policy.host }
+        const code = state.verdict(request.check(policy.now))
+        early code != alert.Code.none.raw() => self.fail(code)
+        early !state.mount(leaf, &var self.peer) => self.fail(alert.Code.paper.raw())
+        early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
+        self.meta.stage = alert.Stage.verify.raw()
+        state.outcome(0, state.level(&self.schedule), state.Event.none.raw(), self.meta.stage)
+    }
+    fn verify(self: &var Self, raw: &[u8]) -> state.Step {
+        let hash: [u8; 32] = empty
+        early !state.read(&var self.digest, &var hash) => self.fail(alert.Code.inner.raw())
+        const code = state.check(&raw[4..], &hash, &self.peer)
+        early code != alert.Code.none.raw() => self.fail(code)
+        early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
+        self.meta.stage = alert.Stage.done.raw()
+        state.outcome(0, state.level(&self.schedule), state.Event.none.raw(), self.meta.stage)
+    }
+    fn finish(self: &var Self, raw: &[u8], output: &var [u8]) -> state.Step {
+        let prior: [u8; 32] = empty
+        early !state.read(&var self.digest, &var prior) => self.fail(alert.Code.inner.raw())
+        const peer = state.pick(1, &self.schedule)
+        const expect = schedule.Seed.from(&peer).verify(&prior)
+        const code = message.done(&raw[4..], &expect)
+        early code != alert.Code.none.raw() => self.fail(code)
+        early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
+        let hash: [u8; 32] = empty
+        early !state.read(&var self.digest, &var hash) => self.fail(alert.Code.inner.raw())
+        let sender = state.pick(0, &self.schedule)
+        early !state.derive(&hash, 1, &var self.schedule) => self.fail(alert.Code.inner.raw())
+        const proof = schedule.Seed.from(&sender).verify(&hash)
+        alert.wipe(&var sender)
+        const size = message.write(alert.Form.done.raw(), &proof, output)
+        early size == 0 => self.fail(alert.Code.inner.raw())
+        early !state.feed(&output[..size], &var self.digest) => self.fail(alert.Code.inner.raw())
+        let last: [u8; 32] = empty
+        early !state.read(&var self.digest, &var last) => self.fail(alert.Code.inner.raw())
+        early !state.derive(&last, 2, &var self.schedule) => self.fail(alert.Code.inner.raw())
+        self.meta.stage = alert.Stage.ready.raw()
+        state.outcome(size, alert.Level.live.raw(), state.Event.ready.raw(), self.meta.stage)
+    }
+    fn issue(self: &var Self, body: &[u8]) -> state.Step {
+        const parsed = message.ticket(body)
+        early !parsed.valid => self.fail(parsed.alert)
+        const width = parsed.body.size()
+        early width + 776 > room => self.fail(alert.Code.decode.raw())
+        const base = state.pick(3, &self.schedule)
+        const secret = schedule.Seed.from(&base).ticket(&body[parsed.nonce.start..parsed.nonce.end])
+        alert.copy(&secret, &var self.store.resume)
+        alert.copy(&body[parsed.body.start..parsed.body.end], &var self.vault.data[776..776 + width])
+        self.store.age = parsed.age
+        self.vault.shift = parsed.shift
+        self.vault.ticket = width
+        self.vault.ready = 1
+        state.outcome(0, alert.Level.live.raw(), state.Event.ticket.raw(), self.meta.stage)
+    }
+    fn update(self: &var Self, body: &[u8], output: &var [u8]) -> state.Step {
+        const ask = switch message.update(body) {
+            Option.some(value) => value
+            Option.none => 2
+        }
+        early ask == 2 => self.fail(alert.Code.fault.raw())
+        early !state.derive(&empty, 3, &var self.schedule) => self.fail(alert.Code.inner.raw())
+        early ask == 0 => state.outcome(0, alert.Level.live.raw(), state.Event.read.raw(), self.meta.stage)
+        const reply: [u8; 1] = [0]
+        const size = message.write(alert.Form.update.raw(), &reply, output)
+        early size == 0 => self.fail(alert.Code.inner.raw())
+        early !state.derive(&empty, 4, &var self.schedule) => self.fail(alert.Code.inner.raw())
+        state.outcome(size, alert.Level.live.raw(), state.Event.read.raw() | state.Event.write.raw(), self.meta.stage)
+    }
+    pub fn rotate(self: &var Self, ask: bool, output: &var [u8]) -> state.Step {
+        early self.meta.stage != alert.Stage.ready.raw() => self.fail(alert.Code.wrong.raw())
+        const body: [u8; 1] = [state.bit(ask, 1)]
+        const size = message.write(alert.Form.update.raw(), &body, output)
+        early size == 0 => self.fail(alert.Code.inner.raw())
+        early !state.derive(&empty, 4, &var self.schedule) => self.fail(alert.Code.inner.raw())
+        state.outcome(size, alert.Level.live.raw(), state.Event.write.raw(), self.meta.stage)
+    }
+    pub fn feed(self: &var Self, raw: &[u8], policy: state.Policy, output: &var [u8]) -> state.Step {
+        early self.meta.stage == alert.Stage.failed.raw() || self.meta.stage == alert.Stage.closed.raw() => self.fail(alert.Code.wrong.raw())
+        early raw.len() < 4 || 4 + alert.triple(raw, 1) != raw.len() => self.fail(alert.Code.decode.raw())
+        const form = raw[0]
+        const stage = self.meta.stage
+        early (stage == alert.Stage.offer.raw() || stage == alert.Stage.retry.raw()) && form == alert.Form.server.raw() => self.server(raw, output)
+        early stage == alert.Stage.sealed.raw() && form == alert.Form.sealed.raw() => self.sealed(raw)
+        early stage == alert.Stage.paper.raw() && form == alert.Form.paper.raw() => self.papers(raw, policy)
+        early stage == alert.Stage.verify.raw() && form == alert.Form.verify.raw() => self.verify(raw)
+        early stage == alert.Stage.done.raw() && form == alert.Form.done.raw() => self.finish(raw, output)
+        early stage == alert.Stage.ready.raw() && form == alert.Form.ticket.raw() => self.issue(&raw[4..])
+        early stage == alert.Stage.ready.raw() && form == alert.Form.update.raw() => self.update(&raw[4..], output)
+        self.fail(alert.Code.wrong.raw())
+    }
+    pub fn secrets(self: &Self) -> schedule.Secrets {
+        state.query(self.meta.suite, &self.schedule)
+    }
+    pub fn packet(self: &Self, sender: bool) -> schedule.Material {
+        state.packet(self.meta.suite, sender, &self.schedule)
+    }
+    pub fn token(self: &Self) -> [u8; 32] {
+        state.pick(2, &self.schedule)
+    }
+    pub fn key(self: &Self) -> [u8; 32] {
+        self.store.resume
+    }
+    pub fn ticket(self: &Self, output: &var [u8]) -> state.Ticket {
+        early self.vault.ready == 0 || output.len() < self.vault.ticket => state.Ticket { valid: false, life: 0, shift: 0, length: self.vault.ticket, secret: empty }
+        alert.copy(&self.vault.data[776..776 + self.vault.ticket], &var output[..self.vault.ticket])
+        state.Ticket { valid: true, life: self.store.age, shift: self.vault.shift, length: self.vault.ticket, secret: self.store.resume }
+    }
+    pub fn status(self: &Self) -> state.Status {
+        state.Status { stage: self.meta.stage, suite: self.meta.suite, alert: self.meta.alert, age: self.store.age }
+    }
+    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+        early output.len() < self.meta.length => 0
+        alert.copy(&self.store.protocol[..self.meta.length], &var output[..self.meta.length])
+        self.meta.length
+    }
+}
