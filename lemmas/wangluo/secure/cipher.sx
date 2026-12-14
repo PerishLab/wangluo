@@ -3,6 +3,7 @@ import wangluo.secure.{alert, hkdf}
 
 const limit: u64 = 0xffffffffffffffff
 const head: usize = 5
+const zero: u8 = 0
 
 pub struct Outcome {
     pub length: usize
@@ -118,7 +119,7 @@ Key : Self {
         output[0] = alert.Kind.data.raw()
         alert.store(alert.Version.prior.raw(), output, 1)
         alert.store(cipher.as<u16>(), output, 3)
-        let scratch: [u8; 16385] = [0; 16385]
+        let scratch = List.filled(inner, zero)
         alert.copy(plain, &var scratch[..plain.len()])
         scratch[plain.len()] = kind
         const nonce = mask(&self.vector, self.sequence)

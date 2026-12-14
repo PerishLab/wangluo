@@ -161,15 +161,17 @@ Client : Self {
         self.queue.used += body.len()
         true
     }
-    fn pop(self: &var Self, copy: &var [u8]) -> usize {
+    fn next(self: &Self) -> usize {
         early self.queue.used < 4 => 0
         const total = 4 + alert.triple(&self.queue.hand, 1)
         early total > limit => limit + 1
         early total > self.queue.used => 0
+        total
+    }
+    fn pop(self: &var Self, total: usize, copy: &var [u8]) {
         alert.copy(&self.queue.hand[..total], &var copy[..total])
         record.shift(&var self.queue.hand[..self.queue.used], total)
         self.queue.used -= total
-        total
     }
     fn commit(self: &var Self, step: state.Step, data: &[u8], send: &var [u8]) -> usize {
         const fence = (step.event & (state.Event.hand.raw() | state.Event.ready.raw() | state.Event.read.raw())) != 0
@@ -183,12 +185,14 @@ Client : Self {
         let produced: usize = 0
         let events: u8 = 0
         let buffer: [u8; 1024] = [0; 1024]
-        let copy = List.filled(limit, zero)
         for slot in 0..8 {
-            const total = self.pop(&var copy[..limit])
+            const total = self.next()
             early total == 0 => break
             early total > limit => self.abort(alert.Code.decode.raw(), send)
+            let copy = List.filled(total, zero)
+            self.pop(total, &var copy[..total])
             const step = advance(&copy[..total], policy, &var buffer, &var self.engine)
+            alert.wipe(&var copy[..total])
             early step.alert != alert.Code.none.raw() => self.abort(step.alert, send)
             const added = self.commit(step, &buffer[..step.written], &var send[produced..])
             early added == cap + 2 => self.abort(alert.Code.wrong.raw(), send)
@@ -219,14 +223,15 @@ Client : Self {
     fn sealed(self: &var Self, wire: &[u8], policy: state.Policy, send: &var [u8]) -> Report {
         early !record.ready(&self.reader) => self.abort(alert.Code.wrong.raw(), send)
         const frame = record.scan(wire)
-        let plain: [u8; 16640] = [0; 16640]
-        const outcome = record.unpack(record.Wire { bytes: wire }, frame.length, &var plain, &var self.reader)
+        let plain = List.filled(frame.length, zero)
+        const outcome = record.unpack(record.Wire { bytes: wire }, frame.length, &var plain[..frame.length], &var self.reader)
         early !outcome.valid => self.abort(outcome.alert, send)
         const total = record.size + frame.length
-        const slice = &plain[..outcome.length]
-        early outcome.kind == alert.Kind.alert.raw() => self.notice(slice, total, send)
+        early outcome.kind == alert.Kind.alert.raw() => self.notice(&plain[..outcome.length], total, send)
         early outcome.kind != alert.Kind.hand.raw() => self.abort(alert.Code.wrong.raw(), send)
-        early !self.push(slice) => self.abort(alert.Code.decode.raw(), send)
+        const saved = self.push(&plain[..outcome.length])
+        alert.wipe(&var plain[..outcome.length])
+        early !saved => self.abort(alert.Code.decode.raw(), send)
         mark(self.drain(policy, send), total)
     }
     pub fn receive(self: &var Self, wire: &[u8], policy: state.Policy, send: &var [u8]) -> Report {
@@ -251,8 +256,8 @@ Client : Self {
         early frame.status == record.State.more.raw() => reply(0, 0, 0, alert.Stage.ready.raw())
         early frame.status == record.State.error.raw() => self.abort(frame.alert, send)
         early frame.kind != alert.Kind.data.raw() => self.abort(alert.Code.wrong.raw(), send)
-        let buffer: [u8; 16640] = [0; 16640]
-        const outcome = record.unpack(record.Wire { bytes: wire }, frame.length, &var buffer, &var self.reader)
+        let buffer = List.filled(frame.length, zero)
+        const outcome = record.unpack(record.Wire { bytes: wire }, frame.length, &var buffer[..frame.length], &var self.reader)
         early !outcome.valid => self.abort(outcome.alert, send)
         const total = record.size + frame.length
         early outcome.kind == alert.Kind.hand.raw() => mark(self.post(&buffer[..outcome.length], send), total)
