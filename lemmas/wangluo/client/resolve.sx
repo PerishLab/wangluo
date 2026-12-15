@@ -1,10 +1,18 @@
 import wangluo.client.port
 import wangluo.endpoint
-import wangluo.name.{answer, book, dns, host, label, seek, text}
+import wangluo.name.{answer, book, dns, head, host, label, seek, text}
 
 const packet: usize = 4096
 const turns: usize = 64
+const prefix: usize = 2
 const zero: u8 = 0
+
+enum Mask: usize {
+    byte = 255
+    shift = 8
+}
+
+Mask : Copy {}
 
 pub view Plan {
     pub table: host.Table
@@ -34,6 +42,7 @@ struct Call {
     peer: text.Host
     stream: bool
     due: u64
+    limit: u64
 }
 
 Call : Copy {}
@@ -71,19 +80,61 @@ fn finish(store: &seek.Store) -> Result {
     }
 }
 
-fn missed(engine: &var seek.Engine, store: &var seek.Store) -> Turn {
-    const next = engine.miss(store)
-    Turn { step: next, error: port.Error.resolve.raw(), stop: !active(next) }
+fn tail(total: usize, used: usize) -> usize {
+    early used >= total => 1
+    total - used
 }
 
-fn advance(engine: &var seek.Engine, store: &var seek.Store, reply: &[u8], got: port.Outcome) -> Turn {
-    early got.error == port.Error.expired.raw() => Turn { step: seek.Step.fail, error: port.Error.expired.raw(), stop: true }
-    early got.error != port.Error.none.raw() || got.count == 0 => missed(engine, store)
-    const next = engine.feed(store, &reply[..got.count])
-    early next == seek.Step.done || next == seek.Step.found => Turn { step: next, error: port.Error.none.raw(), stop: true }
-    early next == seek.Step.fail => Turn { step: next, error: port.Error.resolve.raw(), stop: true }
-    const done = !active(next) && next != seek.Step.ignore
-    Turn { step: next, error: port.Error.resolve.raw(), stop: done }
+fn remaining(engine: &seek.Engine, store: &seek.Store) -> usize {
+    const peers = engine.book.peers.len()
+    early peers == 0 => 1
+    const rounds = tail(engine.book.tries.into<usize>(), store.route.round.into<usize>())
+    const rest = tail(peers, store.route.peer)
+    rest + (rounds - 1) * peers
+}
+
+fn split(now: u64, due: u64, count: usize) -> u64 {
+    early now >= due || count <= 1 => due
+    const span = due - now
+    const piece = span / count.into<u64>()
+    early piece == 0 => now + 1
+    now + piece
+}
+
+fn budget(meter: &var port.Meter, due: u64, count: usize) -> u64 {
+    early due == 0 || count <= 1 => due
+    switch meter.steady() {
+        Option.some(now) => split(now, due, count)
+        Option.none => due
+    }
+}
+
+fn offset(bytes: &[u8], stream: bool) -> usize {
+    early !stream => 0
+    switch head.inner(bytes) {
+        Option.some(body) => {
+            early body.len() + prefix == bytes.len() => prefix
+            bytes.len() + 1
+        }
+        Option.none => bytes.len() + 1
+    }
+}
+
+fn start(stream: bool) -> usize {
+    early stream => prefix
+    0
+}
+
+fn pack(reply: &var [u8], count: usize, stream: bool) -> usize {
+    early !stream => count
+    reply[0] = (count >> Mask.shift.raw()).as<u8>()
+    reply[1] = (count & Mask.byte.raw()).as<u8>()
+    prefix + count
+}
+
+fn missed(engine: &var seek.Engine, store: &var seek.Store, error: u8) -> Turn {
+    const next = engine.miss(store)
+    Turn { step: next, error, stop: !active(next) }
 }
 
 fn fail(error: u8) -> Turn {
@@ -93,6 +144,22 @@ fn fail(error: u8) -> Turn {
 view State {
     engine: &var seek.Engine
     store: &var seek.Store
+    meter: &var port.Meter
+}
+
+fn expired(state: &var State, limit: u64) -> Turn {
+    early port.expired(state.meter, limit) => fail(port.Error.expired.raw())
+    missed(state.engine, state.store, port.Error.expired.raw())
+}
+
+fn advance(state: &var State, reply: &[u8], got: port.Outcome, limit: u64) -> Turn {
+    early got.error == port.Error.expired.raw() => expired(state, limit)
+    early got.error != port.Error.none.raw() || got.count == 0 => missed(state.engine, state.store, port.Error.resolve.raw())
+    const next = state.engine.feed(state.store, reply)
+    early next == seek.Step.done || next == seek.Step.found => Turn { step: next, error: port.Error.none.raw(), stop: true }
+    early next == seek.Step.fail => Turn { step: next, error: port.Error.resolve.raw(), stop: true }
+    const done = !active(next) && next != seek.Step.ignore
+    Turn { step: next, error: port.Error.resolve.raw(), stop: done }
 }
 
 Pump : Self {
@@ -108,14 +175,19 @@ Pump : Self {
             Option.none => 0
         }
         early width == 0 => fail(port.Error.resolve.raw())
+        const skip = offset(&self.wire[..width], call.stream)
+        early skip > width => fail(port.Error.resolve.raw())
         const item = port.Query {
             peer: port.Address { host: call.peer, port: endpoint.domain },
             stream: call.stream,
-            request: &self.wire[..width],
+            request: &self.wire[skip..width],
             due: call.due,
         }
-        const got = channel.exchange(item, &var self.reply[..packet])
-        advance(state.engine, state.store, &self.reply[..packet], got)
+        const begin = start(call.stream)
+        const got = channel.exchange(item, &var self.reply[begin..packet])
+        early got.count > packet - begin => missed(state.engine, state.store, port.Error.resolve.raw())
+        const size = pack(&var self.reply[..packet], got.count, call.stream)
+        advance(state, &self.reply[..size], got, call.limit)
     }
     fn run(self: &var Self, task: Task, channel: &var port.Packet, meter: &var port.Meter) -> Result {
         let name = List.filled(label.limit, zero)
@@ -144,9 +216,11 @@ Pump : Self {
         for turn in 0..turns {
             early port.expired(meter, task.plan.due) => bad(port.Error.expired.raw())
             const stream = store.route.stream != 0
-            let state = State { engine: &var engine, store: &var store }
+            const count = remaining(&engine, &store)
+            const due = budget(meter, task.plan.due, count)
+            let state = State { engine: &var engine, store: &var store, meter }
             const found = switch state.engine.peer(state.store) {
-                Option.some(peer) => self.step(Call { peer, stream, due: task.plan.due }, &var state, channel)
+                Option.some(peer) => self.step(Call { peer, stream, due, limit: task.plan.due }, &var state, channel)
                 Option.none => fail(port.Error.resolve.raw())
             }
             early found.stop && found.error == port.Error.none.raw() => finish(state.store)

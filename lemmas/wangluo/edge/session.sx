@@ -131,8 +131,13 @@ Session : Self {
     }
 }
 
-pub fn finish(session: Session, due: u64) {
+fn detach(session: Session, due: u64) -> socket.Stream {
     let live = session
     live.close(due)
-    live.wire.close()
+    live.wire
+}
+
+pub fn finish(session: Session, due: u64) {
+    const wire = detach(session, due)
+    wire.close()
 }
