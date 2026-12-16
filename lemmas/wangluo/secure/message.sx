@@ -24,7 +24,7 @@ Chain : Copy {}
 
 pub struct Peer {
     pub kind: u8
-    pub body: [u8; 512]
+    pub body: List<u8>
     pub extra: [u8; 16]
     pub width: usize
     pub tail: usize
@@ -154,7 +154,7 @@ Peer : Self {
     pub fn idle(kind: u8) -> Peer {
         Peer {
             kind,
-            body: [0; 512],
+            body: List.filled(limit, blank[0]),
             extra: [0; 16],
             width: 0,
             tail: 0,
@@ -177,7 +177,7 @@ Peer : Self {
         true
     }
     pub fn wipe(self: &var Self) {
-        alert.wipe(&var self.body)
+        alert.wipe(&var self.body[..limit])
         alert.wipe(&var self.extra)
         self.kind = 0
         self.width = 0

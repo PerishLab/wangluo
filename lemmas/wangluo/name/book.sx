@@ -176,7 +176,10 @@ Cursor : Self {
         early tagged(word, 0) => self.peer(source, peers)
         early tagged(word, 1) => self.zone(source, search)
         early tagged(word, 2) => self.option(source)
-        self.rest(source)
+        switch (text.Source { bytes: word }).host() {
+            Option.some(item) => self.keep(source, peers, item)
+            Option.none => self.rest(source)
+        }
     }
 }
 

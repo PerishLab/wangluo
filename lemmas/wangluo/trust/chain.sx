@@ -1,4 +1,4 @@
-import wangluo.trust.{certificate, clock, der, extend, guard, verify}
+import wangluo.trust.{certificate, clock, der, extend, guard, index, verify}
 
 pub const limit: usize = 8
 const slots: usize = 32
@@ -26,6 +26,13 @@ pub view Bundle {
 }
 
 Bundle : Copy {}
+
+Bundle : Self {
+    pub fn prepare(self: Self, table: &var [der.Span]) -> Bundle {
+        early !index.build(self.data, self.spans, table) => Bundle { data: self.data, spans: &table[..0] }
+        Bundle { data: self.data, spans: &table[..index.room(self.spans.len())] }
+    }
+}
 
 pub view Request {
     pub leaf: &[u8]
@@ -148,8 +155,10 @@ Request : Self {
         false
     }
     fn direct(self: Self, item: certificate.Certificate) -> u8 {
-        for index in 0..self.roots.spans.len() {
-            const span = self.roots.spans[index]
+        const range = index.find(self.roots.spans, self.leaf, item.identity.owner)
+        for at in range.start..range.end {
+            const span = self.roots.spans[at]
+            early span.start >= span.end || span.end > self.roots.data.len() => continue
             const root = &self.roots.data[span.start..span.end]
             early !equal(self.leaf, root) => continue
             const signer = verify.Signer { data: self.leaf, key: item.identity.key }
@@ -163,8 +172,10 @@ Request : Self {
         const body = self.slice(stack.slot[stack.top])
         const current = certificate.parse(body).certificate
         const below = stack.below[stack.top]
-        for index in 0..self.roots.spans.len() {
-            const span = self.roots.spans[index]
+        const range = index.find(self.roots.spans, body, current.identity.parent)
+        for at in range.start..range.end {
+            const span = self.roots.spans[at]
+            early span.start >= span.end || span.end > self.roots.data.len() => continue
             const root = &self.roots.data[span.start..span.end]
             const parsed = certificate.parse(root)
             early parsed.state != extend.Status.valid.raw() => continue

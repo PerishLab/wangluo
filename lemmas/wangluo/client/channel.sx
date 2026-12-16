@@ -1,5 +1,5 @@
-import wangluo.client.port
-import wangluo.secure.{alert, offer, state, tls}
+import wangluo.client.{port, ticket}
+import wangluo.secure.{alert, offer, record, state, tls}
 import wangluo.trust.chain
 import wangluo.wire.token
 
@@ -24,6 +24,13 @@ pub view Policy {
 
 Policy : Copy {}
 
+pub view Target {
+    pub policy: Policy
+    pub port: u16
+}
+
+Target : Copy {}
+
 view Rule {
     policy: state.Policy
     due: u64
@@ -39,37 +46,29 @@ struct Queue {
     data: List<u8>
     start: usize
     end: usize
+    plain: usize
+    limit: usize
 }
 
 pub struct Channel {
     alert: u8
     error: u8
     wire: Queue
-    plain: Queue
     out: List<u8>
     core: tls.Client
-}
-
-fn flush(wire: &var port.Wire, data: &[u8], due: u64) -> u8 {
-    early data.len() == 0 => port.Error.none.raw()
-    let at: usize = 0
-    for step in 0..Limit.turns.raw() {
-        early at >= data.len() => port.Error.none.raw()
-        const wrote = wire.write(&data[at..], due)
-        early wrote.error != port.Error.none.raw() => wrote.error
-        early wrote.count == 0 => port.Error.closed.raw()
-        at += wrote.count
-    }
-    port.Error.closed.raw()
+    pass: ticket.Pass
 }
 
 Queue : Self {
     fn reset(self: &var Self) {
         self.start = 0
         self.end = 0
+        self.plain = 0
+        self.limit = 0
     }
     fn shift(self: &var Self, count: usize) {
         self.start += count
+        early count > 0
         early self.start >= self.end => self.reset()
         early self.start == 0
         const left = self.end - self.start
@@ -78,9 +77,11 @@ Queue : Self {
         }
         self.start = 0
         self.end = left
+        self.plain = 0
+        self.limit = 0
     }
     fn clear(self: &var Self) {
-        alert.wipe(&var self.data[self.start..self.end])
+        alert.wipe(&var self.data[..self.end])
         self.reset()
     }
     fn pull(self: &var Self, wire: &var port.Wire, due: u64) -> port.Outcome {
@@ -92,10 +93,12 @@ Queue : Self {
         got
     }
     fn serve(self: &var Self, output: &var [u8]) -> usize {
-        const have = self.end - self.start
+        const have = self.limit - self.plain
         const take = token.clip(have, output.len(), have.into<u64>())
-        alert.copy(&self.data[self.start..self.start + take], &var output[..take])
-        self.shift(take)
+        early take == 0 => 0
+        output[..take].copy(&self.data[self.plain..self.plain + take])
+        alert.wipe(&var self.data[self.plain..self.plain + take])
+        self.plain += take
         take
     }
 }
@@ -110,8 +113,8 @@ Core : Self {
     fn intake(self: Self, bytes: &[u8], rule: state.Policy, out: &var [u8]) -> tls.Report {
         self.core.receive(bytes, rule, out)
     }
-    fn decode(self: Self, bytes: &[u8], plain: &var [u8], note: &var [u8]) -> tls.Report {
-        self.core.read(bytes, plain, note)
+    fn decode(self: Self, bytes: &var [u8], note: &var [u8]) -> tls.Report {
+        self.core.decode(bytes, note)
     }
     fn protect(self: Self, bytes: &[u8], out: &var [u8]) -> tls.Report {
         self.core.write(bytes, out)
@@ -122,9 +125,8 @@ fn stage(core: &tls.Client) -> u8 {
     core.status().stage
 }
 
-fn wipe(wire: &var Queue, plain: &var Queue, core: &var tls.Client) {
+fn wipe(wire: &var Queue, core: &var tls.Client) {
     wire.clear()
-    plain.clear()
     core.wipe()
 }
 
@@ -142,16 +144,26 @@ fn serve(output: &var [u8], queue: &var Queue) -> usize {
 
 Channel : Self {
     pub fn create() -> Channel {
-        Channel { alert: alert.Code.none.raw(), error: port.Error.none.raw(), wire: Queue { data: List.filled(Limit.buffer.raw(), zero), start: 0, end: 0 }, plain: Queue { data: List.filled(Limit.buffer.raw(), zero), start: 0, end: 0 }, out: List.filled(Limit.buffer.raw(), zero), core: tls.Client.start() }
+        Channel { alert: alert.Code.none.raw(), error: port.Error.none.raw(), wire: Queue { data: List.filled(Limit.buffer.raw(), zero), start: 0, end: 0, plain: 0, limit: 0 }, out: List.filled(Limit.buffer.raw(), zero), core: tls.Client.start(), pass: ticket.Pass.create() }
     }
-    fn clean(self: &var Self) {
-        early stage(&self.core) == alert.Stage.idle.raw()
-        wipe(&var self.wire, &var self.plain, &var self.core)
-        *self = Channel.create()
+    pub fn match(self: &Self, key: &[u8; 32]) -> bool {
+        self.pass.match(key)
+    }
+    pub fn quiet(self: &Self) -> bool {
+        self.wire.plain == self.wire.limit && self.wire.start == self.wire.end
+    }
+    pub fn resumed(self: &Self) -> bool {
+        self.core.status().resumed
+    }
+    fn clean(self: &var Self, key: &[u8; 32], now: u64) {
+        wipe(&var self.wire, &var self.core)
+        self.alert = alert.Code.none.raw()
+        self.error = port.Error.none.raw()
+        ticket.begin(&var self.pass, key, now, &var self.core)
     }
     fn abort(self: &var Self, wire: &var port.Wire, code: u8, error: u8) -> u8 {
         self.alert = code
-        wipe(&var self.wire, &var self.plain, &var self.core)
+        wipe(&var self.wire, &var self.core)
         wire.shut()
         self.error = error
         error
@@ -159,7 +171,7 @@ Channel : Self {
     fn step(self: &var Self, wire: &var port.Wire, rule: Rule) -> u8 {
         const report = (Core { core: &var self.core }).intake(&self.wire.data[self.wire.start..self.wire.end], rule.policy, &var self.out[..Limit.send.raw()])
         shift(report.consumed, &var self.wire)
-        const sent = flush(wire, &self.out[..report.produced], rule.due)
+        const sent = port.flush(wire, &self.out[..report.produced], rule.due)
         early report.stage == alert.Stage.failed.raw() => self.abort(wire, report.alert, port.Error.secure.raw())
         early sent != port.Error.none.raw() => self.abort(wire, alert.Code.none.raw(), sent)
         early report.stage == alert.Stage.closed.raw() => self.abort(wire, report.alert, port.Error.closed.raw())
@@ -198,12 +210,22 @@ Channel : Self {
         const first = (Core { core: &var self.core }).begin(plan, &var self.out[..Limit.send.raw()])
         alert.wipe(&var secret)
         early first.stage == alert.Stage.failed.raw() || first.produced == 0 => self.abort(wire, first.alert, port.Error.secure.raw())
-        const sent = flush(wire, &self.out[..first.produced], rule.due)
+        const sent = port.flush(wire, &self.out[..first.produced], rule.due)
         early sent != port.Error.none.raw() => self.abort(wire, alert.Code.none.raw(), sent)
         self.drive(wire, meter, rule)
     }
     pub fn open(self: &var Self, wire: &var port.Wire, meter: &var port.Meter, policy: Policy) -> u8 {
-        self.clean()
+        self.pass.wipe()
+        self.dial(wire, meter, Target { policy, port: 0 })
+    }
+    pub fn dial(self: &var Self, wire: &var port.Wire, meter: &var port.Meter, target: Target) -> u8 {
+        const policy = target.policy
+        const key = ticket.bind(policy.host, target.port, policy.alpn, policy.roots)
+        const stamp = switch meter.steady() {
+            Option.some(value) => value
+            Option.none => 0
+        }
+        self.clean(&key, stamp)
         switch meter.wall() {
             Option.some(now) => self.launch(wire, meter, Rule { policy: state.Policy { host: policy.host, alpn: policy.alpn, roots: policy.roots, now }, due: policy.due })
             Option.none => self.abort(wire, alert.Code.none.raw(), port.Error.clock.raw())
@@ -217,7 +239,7 @@ Channel : Self {
             const take = token.clip(data.len() - at, Limit.frame.raw(), Limit.frame.raw().into<u64>())
             const report = (Core { core: &var self.core }).protect(&data[at..at + take], &var self.out[..Limit.buffer.raw()])
             early report.stage == alert.Stage.failed.raw() || report.produced == 0 => self.abort(wire, report.alert, port.Error.secure.raw())
-            const sent = flush(wire, &self.out[..report.produced], due)
+            const sent = port.flush(wire, &self.out[..report.produced], due)
             early sent != port.Error.none.raw() => self.abort(wire, alert.Code.none.raw(), sent)
             at += report.consumed
         }
@@ -228,15 +250,17 @@ Channel : Self {
         port.good(0)
     }
     fn loaded(self: &var Self, count: usize) -> port.Outcome {
-        self.plain.start = 0
-        self.plain.end = count
+        self.wire.limit = self.wire.plain + count
         port.good(count)
     }
     fn pump(self: &var Self, wire: &var port.Wire, due: u64) -> port.Outcome {
         let note: [u8; 128] = [0; 128]
-        const report = (Core { core: &var self.core }).decode(&self.wire.data[self.wire.start..self.wire.end], &var self.plain.data[..Limit.buffer.raw()], &var note)
+        const report = (Core { core: &var self.core }).decode(&var self.wire.data[self.wire.start..self.wire.end], &var note)
+        ticket.capture(&var self.pass, report.event, &self.core)
+        self.wire.plain = self.wire.start + record.size
+        self.wire.limit = self.wire.plain
         shift(report.consumed, &var self.wire)
-        const sent = flush(wire, &note[..report.produced], due)
+        const sent = port.flush(wire, &note[..report.produced], due)
         early report.stage == alert.Stage.failed.raw() => port.fail(self.abort(wire, report.alert, port.Error.secure.raw()))
         early sent != port.Error.none.raw() => port.fail(self.abort(wire, alert.Code.none.raw(), sent))
         early report.stage == alert.Stage.closed.raw() => self.ended(report.alert)
@@ -246,14 +270,14 @@ Channel : Self {
     }
     fn closing(self: &var Self, wire: &var port.Wire) -> port.Outcome {
         early self.wire.end > self.wire.start => port.fail(self.abort(wire, alert.Code.none.raw(), port.Error.closed.raw()))
-        wipe(&var self.wire, &var self.plain, &var self.core)
+        wipe(&var self.wire, &var self.core)
         port.good(0)
     }
     fn next(self: &var Self, wire: &var port.Wire, output: &var [u8], due: u64) -> port.Outcome {
         for step in 0..Limit.turns.raw() {
             early self.wire.end <= self.wire.start => port.fail(port.Error.space.raw())
             const decoded = self.pump(wire, due)
-            early decoded.error == port.Error.none.raw() && decoded.count > 0 => port.good(serve(output, &var self.plain))
+            early decoded.error == port.Error.none.raw() && decoded.count > 0 => port.good(serve(output, &var self.wire))
             early decoded.error == port.Error.none.raw() && stage(&self.core) == alert.Stage.closed.raw() => port.good(0)
             early decoded.error != port.Error.none.raw() => decoded
         }
@@ -261,7 +285,7 @@ Channel : Self {
     }
     pub fn receive(self: &var Self, wire: &var port.Wire, output: &var [u8], due: u64) -> port.Outcome {
         early output.len() == 0 => port.good(0)
-        const cached = serve(output, &var self.plain)
+        const cached = serve(output, &var self.wire)
         early cached > 0 => port.good(cached)
         early stage(&self.core) == alert.Stage.closed.raw() => port.good(0)
         early !self.ready() => port.fail(port.Error.invalid.raw())
@@ -277,8 +301,8 @@ Channel : Self {
     pub fn finish(self: &var Self, wire: &var port.Wire, due: u64) {
         let note: [u8; 128] = [0; 128]
         const report = (Core { core: &var self.core }).close(&var note)
-        self.error = flush(wire, &note[..report.produced], due)
-        wipe(&var self.wire, &var self.plain, &var self.core)
+        self.error = port.flush(wire, &note[..report.produced], due)
+        wipe(&var self.wire, &var self.core)
         wire.shut()
     }
     pub fn ready(self: &Self) -> bool {

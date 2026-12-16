@@ -46,7 +46,7 @@ fn tag(clock: &var port.Meter) -> u16 {
     (raw[0].into<u16>() << Shift.high.raw()) | raw[1].into<u16>()
 }
 
-fn locate(clock: &var port.Meter, domain: &[u8], due: u64) -> resolve.Result {
+pub fn locate(clock: &var port.Meter, domain: &[u8], due: u64) -> resolve.Result {
     let hosts = List.filled(Limit.file.raw(), zero)
     let names = List.filled(Limit.file.raw(), zero)
     const first = switch file.hosts(&var hosts[..Limit.file.raw()]) {
@@ -82,6 +82,9 @@ fn connect(link: Link, target: port.Address, clock: &var port.Meter) -> Result<S
 }
 
 Gate : Self {
+    fn start(self: Self, wire: &var port.Wire, meter: &var port.Meter, dial: pool.Dial) -> u8 {
+        self.pool.connect(wire, meter, dial)
+    }
     fn reuse(self: Self, origin: uri.Origin) -> bool {
         self.pool.reuse(origin)
     }
@@ -91,6 +94,28 @@ Gate : Self {
 }
 
 Session : Self {
+    pub fn spare() -> Result<Session, u8> {
+        const wire = socket.Stream.spare()?
+        Result.ok(Session { pool: pool.Pool.create(), wire })
+    }
+    fn reset(self: &var Self, due: u64) {
+        early !self.ready()
+        self.close(due)
+    }
+    pub fn redial(self: &var Self, meter: &var port.Meter, dial: pool.Dial) -> u8 {
+        self.reset(dial.due)
+        switch socket.Stream.open(dial.address) {
+            Result.ok(wire) => {
+                self.wire.replace(wire)
+                (Gate { pool: &var self.pool }).start(&var self.wire, meter, dial)
+            }
+            Result.err(fault) => fault
+        }
+    }
+    pub fn probe(self: &var Self) -> bool {
+        let wire = &var self.wire
+        wire.probe()
+    }
     pub fn dial(link: Link) -> Result<Session, u8> {
         early link.host.len() == 0 || link.port == 0 => Result.err(port.Error.invalid.raw())
         let clock = meter.Meter.open()
@@ -131,13 +156,9 @@ Session : Self {
     }
 }
 
-fn detach(session: Session, due: u64) -> socket.Stream {
+pub fn finish(session: Session, due: u64) {
     let live = session
     live.close(due)
-    live.wire
-}
-
-pub fn finish(session: Session, due: u64) {
-    const wire = detach(session, due)
+    const wire = live.wire
     wire.close()
 }

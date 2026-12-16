@@ -3,7 +3,8 @@ import wangluo.secure.{alert, hkdf}
 
 const limit: u64 = 0xffffffffffffffff
 const head: usize = 5
-const zero: u8 = 0
+pub const wide: u16 = 0x1302
+const none: [u8; 0] = []
 
 pub struct Outcome {
     pub length: usize
@@ -15,7 +16,8 @@ pub struct Outcome {
 Outcome : Copy {}
 
 pub struct Key {
-    bytes: [u8; 32]
+    block: gcm.Cipher
+    stream: aead.Cipher
     vector: [u8; 12]
     sequence: u64
     suite: u16
@@ -31,12 +33,6 @@ fn reject(data: &var [u8], code: u8) -> Outcome {
     fail(code)
 }
 
-fn store(valid: bool, code: &[u8; 16], target: &var [u8]) -> bool {
-    early !valid => false
-    alert.copy(code, target)
-    true
-}
-
 fn mask(vector: &[u8; 12], number: u64) -> [u8; 12] {
     let output: [u8; 12] = *vector
     for index in 0..8 {
@@ -44,14 +40,6 @@ fn mask(vector: &[u8; 12], number: u64) -> [u8; 12] {
         output[4 + index] = output[4 + index] ^ ((number >> shift) & 0xff).as<u8>()
     }
     output
-}
-
-fn protect(suite: u16, plain: &[u8], input: packet.Input, target: &var [u8]) -> bool {
-    let code: [u8; 16] = [0; 16]
-    const inner = plain.len()
-    early suite == alert.Suite.block.raw() => store(gcm.seal(plain, input, &var target[..inner], &var code), &code, &var target[inner..])
-    early suite == alert.Suite.stream.raw() => store(aead.seal(plain, input, &var target[..inner], &var code), &code, &var target[inner..])
-    false
 }
 
 fn strip(data: &[u8]) -> Option<usize> {
@@ -66,24 +54,26 @@ fn strip(data: &[u8]) -> Option<usize> {
 Key : Self {
     pub fn idle(suite: u16) -> Key {
         Key {
-            bytes: [0; 32],
+            block: gcm.Cipher.start(&none),
+            stream: aead.Cipher.start(&none),
             vector: [0; 12],
             sequence: 0,
             suite,
             active: false,
         }
     }
+    pub fn expand(suite: u16, raw: &[u8], vector: &[u8; 12]) -> Key {
+        const stream = suite == alert.Suite.stream.raw()
+        const width = alert.width(suite)
+        early suite == wide && raw.len() != 32 => Key.idle(0)
+        early suite != wide && (width == 0 || width != raw.len()) => Key.idle(0)
+        early stream => Key { block: gcm.Cipher.start(&none), stream: aead.Cipher.start(raw), vector: *vector, sequence: 0, suite, active: true }
+        Key { block: gcm.Cipher.start(raw), stream: aead.Cipher.start(&none), vector: *vector, sequence: 0, suite, active: true }
+    }
     pub fn from(suite: u16, secret: &[u8]) -> Key {
-        const seed = hkdf.Seed { bytes: secret }
-        const material = seed.live(suite)
+        const material = hkdf.Seed.from(secret).live(suite)
         early !material.valid => Key.idle(0)
-        Key {
-            bytes: material.key,
-            vector: material.vector,
-            sequence: 0,
-            suite,
-            active: true,
-        }
+        Key.expand(suite, &material.key[..material.width], &material.vector)
     }
     pub fn ready(self: &Self) -> bool {
         self.active
@@ -92,67 +82,73 @@ Key : Self {
         self.sequence
     }
     pub fn wipe(self: &var Self) {
-        alert.wipe(&var self.bytes)
-        alert.wipe(&var self.vector)
-        self.sequence = 0
-        self.suite = 0
-        self.active = false
+        *self = Key.idle(0)
     }
     pub fn apply(self: &var Self, suite: u16, secret: &[u8]) -> bool {
-        const seed = hkdf.Seed { bytes: secret }
-        const material = seed.live(suite)
-        early !material.valid => false
-        alert.copy(&material.key, &var self.bytes)
-        alert.copy(&material.vector, &var self.vector)
-        self.sequence = 0
-        self.suite = suite
-        self.active = true
-        true
+        *self = Key.from(suite, secret)
+        self.active
+    }
+    fn protect(self: &Self, frame: packet.Nonce, data: &var [u8], code: &var [u8]) -> bool {
+        early self.suite == alert.Suite.stream.raw() => self.stream.protect(frame, data, code)
+        self.block.protect(frame, data, code)
+    }
+    fn recover(self: &Self, frame: packet.Nonce, data: &var [u8], code: &[u8]) -> bool {
+        early self.suite == alert.Suite.stream.raw() => self.stream.recover(frame, data, code)
+        self.block.recover(frame, data, code)
     }
     pub fn seal(self: &var Self, kind: u8, plain: &[u8], output: &var [u8]) -> Outcome {
-        early !self.active || self.sequence == limit => fail(alert.Code.inner.raw())
         early plain.len() > alert.Size.maximum.raw().into<usize>() => fail(alert.Code.large.raw())
-        const inner = plain.len() + 1
-        const cipher = inner + alert.Size.tag.raw().into<usize>()
-        const total = head + cipher
+        early !self.active || self.sequence == limit || output.len() < head + plain.len() + 1 + gcm.tag => fail(alert.Code.inner.raw())
+        output[head..head + plain.len()].copy(plain)
+        self.wrap(kind, plain.len(), output)
+    }
+    pub fn wrap(self: &var Self, kind: u8, length: usize, output: &var [u8]) -> Outcome {
+        early !self.active || self.sequence == limit => fail(alert.Code.inner.raw())
+        early length > alert.Size.maximum.raw().into<usize>() => fail(alert.Code.large.raw())
+        const end = head + length + 1
+        const total = end + gcm.tag
         early output.len() < total => fail(alert.Code.inner.raw())
         output[0] = alert.Kind.data.raw()
         alert.store(alert.Version.prior.raw(), output, 1)
-        alert.store(cipher.as<u16>(), output, 3)
-        let scratch = List.filled(inner, zero)
-        alert.copy(plain, &var scratch[..plain.len()])
-        scratch[plain.len()] = kind
+        alert.store((total - head).as<u16>(), output, 3)
+        output[end - 1] = kind
         const nonce = mask(&self.vector, self.sequence)
         let header: [u8; 5] = [0; 5]
-        alert.copy(&output[..head], &var header)
-        const width = alert.width(self.suite)
-        const input = packet.Input { key: &self.bytes[..width], nonce: &nonce, aad: &header }
-        const done = protect(self.suite, &scratch[..inner], input, &var output[head..total])
-        alert.wipe(&var scratch[..inner])
-        early !done => fail(alert.Code.inner.raw())
+        header.copy(&output[..head])
+        let code: [u8; 16] = [0; 16]
+        const frame = packet.Nonce { nonce: &nonce, aad: &header }
+        early !self.protect(frame, &var output[head..end], &var code) => reject(&var output[head..end], alert.Code.inner.raw())
+        output[end..total].copy(&code)
         self.sequence += 1
         Outcome { length: total, kind: alert.Kind.data.raw(), alert: alert.Code.none.raw(), valid: true }
     }
-    fn unpack(self: &Self, body: &[u8], input: packet.Input, plain: &var [u8]) -> bool {
-        const inner = body.len() - alert.Size.tag.raw().into<usize>()
-        early self.suite == alert.Suite.block.raw() => gcm.open(&body[..inner], input, &body[inner..], plain)
-        early self.suite == alert.Suite.stream.raw() => aead.open(&body[..inner], input, &body[inner..], plain)
-        false
+    pub fn unwrap(self: &var Self, wire: &var [u8]) -> Outcome {
+        early wire.len() <= head + gcm.tag => fail(alert.Code.record.raw())
+        const end = wire.len() - gcm.tag
+        let header: [u8; 5] = [0; 5]
+        header.copy(&wire[..head])
+        let code: [u8; 16] = [0; 16]
+        code.copy(&wire[end..])
+        self.decode(&header, &code, &var wire[head..end])
     }
     pub fn open(self: &var Self, header: &[u8], body: &[u8], output: &var [u8]) -> Outcome {
+        early body.len() <= gcm.tag => fail(alert.Code.record.raw())
+        const inner = body.len() - gcm.tag
+        early output.len() < inner => fail(alert.Code.inner.raw())
+        output[..inner].copy(&body[..inner])
+        self.decode(header, &body[inner..], &var output[..inner])
+    }
+    fn decode(self: &var Self, header: &[u8], code: &[u8], output: &var [u8]) -> Outcome {
         early !self.active || self.sequence == limit => fail(alert.Code.inner.raw())
         early header.len() != head => fail(alert.Code.decode.raw())
         early header[0] != alert.Kind.data.raw() => fail(alert.Code.wrong.raw())
         early alert.load(header, 1) != alert.Version.prior.raw() => fail(alert.Code.decode.raw())
-        early body.len() > alert.Size.ceiling.raw().into<usize>() => fail(alert.Code.large.raw())
-        early body.len() <= alert.Size.tag.raw().into<usize>() => fail(alert.Code.record.raw())
-        const inner = body.len() - alert.Size.tag.raw().into<usize>()
-        early output.len() < inner => fail(alert.Code.inner.raw())
+        const inner = output.len()
+        early inner + gcm.tag > alert.Size.ceiling.raw().into<usize>() => fail(alert.Code.large.raw())
+        early alert.load(header, 3).into<usize>() != inner + gcm.tag => reject(output, alert.Code.record.raw())
         const nonce = mask(&self.vector, self.sequence)
-        const width = alert.width(self.suite)
-        const input = packet.Input { key: &self.bytes[..width], nonce: &nonce, aad: header }
-        const done = self.unpack(body, input, &var output[..inner])
-        early !done => reject(&var output[..inner], alert.Code.record.raw())
+        const frame = packet.Nonce { nonce: &nonce, aad: header }
+        early !self.recover(frame, output, code) => reject(output, alert.Code.record.raw())
         const found = switch strip(&output[..inner]) {
             Option.some(spot) => spot
             Option.none => inner

@@ -1,4 +1,4 @@
-import wangluo.client.{channel, port, uri}
+import wangluo.client.{channel, port, ticket, uri}
 import wangluo.secure.alert
 import wangluo.trust.chain
 import wangluo.wire.token
@@ -42,8 +42,8 @@ view Live {
 }
 
 Live : Self {
-    fn start(self: Self, wire: &var port.Wire, meter: &var port.Meter, policy: channel.Policy) -> u8 {
-        self.channel.open(wire, meter, policy)
+    fn start(self: Self, wire: &var port.Wire, meter: &var port.Meter, target: channel.Target) -> u8 {
+        self.channel.dial(wire, meter, target)
     }
     fn push(self: Self, wire: &var port.Wire, data: &[u8], due: u64) -> u8 {
         self.channel.send(wire, data, due)
@@ -71,7 +71,8 @@ Pool : Self {
     pub fn match(self: &Self, origin: uri.Origin) -> bool {
         const open = token.has(self.meta.flags, Flag.open.raw())
         const keep = token.has(self.meta.flags, Flag.keep.raw())
-        early !open || !keep || !live(&self.channel) => false
+        early !open || !keep => false
+        early !live(&self.channel) || !self.channel.quiet() => false
         const current = uri.Origin { host: &self.host[..self.meta.used], port: self.meta.port }
         uri.same(current, origin)
     }
@@ -90,17 +91,25 @@ Pool : Self {
         self.meta.used = host.len()
         self.meta.port = number
         self.meta.flags = Flag.open.raw() | Flag.keep.raw()
-        self.meta.uses += 1
+        self.meta.uses = 1
+    }
+    pub fn resumed(self: &Self) -> bool {
+        self.channel.resumed()
+    }
+    fn accept(self: &var Self, dial: Dial) -> bool {
+        early !self.ready() => false
+        const origin = uri.Origin { host: dial.host, port: dial.address.port }
+        const key = ticket.bind(dial.host, dial.address.port, dial.alpn, dial.roots)
+        self.channel.match(&key) && self.reuse(origin)
     }
     pub fn connect(self: &var Self, wire: &var port.Wire, meter: &var port.Meter, dial: Dial) -> u8 {
         early dial.host.len() == 0 || dial.host.len() > limit || dial.address.port == 0 => port.Error.invalid.raw()
-        const origin = uri.Origin { host: dial.host, port: dial.address.port }
-        early self.reuse(origin) => port.Error.none.raw()
+        early self.accept(dial) => port.Error.none.raw()
         self.reset(wire, dial.due)
         const linked = wire.connect(dial.address, dial.due)
         early linked != port.Error.none.raw() => linked
         const policy = channel.Policy { host: dial.host, alpn: dial.alpn, roots: dial.roots, due: dial.due }
-        const opened = (Live { channel: &var self.channel }).start(wire, meter, policy)
+        const opened = (Live { channel: &var self.channel }).start(wire, meter, channel.Target { policy, port: dial.address.port })
         early opened != port.Error.none.raw() => opened
         self.store(dial.host, dial.address.port)
         port.Error.none.raw()
@@ -157,5 +166,73 @@ Pool : Self {
     pub fn alpn(self: &Self, output: &var [u8]) -> usize {
         const active = &self.channel
         active.alpn(output)
+    }
+}
+
+pub const capacity: usize = 8
+
+pub struct Rules {
+    pub idle: u64
+    pub uses: u64
+}
+
+Rules : Copy {}
+
+struct Slot {
+    key: [u8; 32]
+    time: u64
+    rank: u64
+    busy: bool
+}
+
+Slot : Copy {}
+
+pub struct Choice {
+    pub index: usize
+    pub reuse: bool
+}
+
+Choice : Copy {}
+
+pub struct Bank {
+    slots: [Slot; capacity]
+    count: usize
+    rank: u64
+    rules: Rules
+}
+
+Bank : Self {
+    pub fn create(count: usize, rules: Rules) -> Bank {
+        const empty = Slot { key: [0; 32], time: 0, rank: 0, busy: false }
+        early count > capacity => Bank { slots: [empty; capacity], count: capacity, rank: 0, rules }
+        Bank { slots: [empty; capacity], count, rank: 0, rules }
+    }
+    fn select(self: &Self, key: &[u8; 32]) -> usize {
+        let best = self.count
+        for at in 0..self.count {
+            const item = self.slots[at]
+            early item.busy => continue
+            early item.rank > 0 && alert.same(&item.key, key) => at
+            early best != self.count && self.slots[best].rank <= item.rank => continue
+            best = at
+        }
+        best
+    }
+    pub fn acquire(self: &var Self, key: &[u8; 32], now: u64) -> Option<Choice> {
+        const index = self.select(key)
+        early index >= self.count => Option.none
+        const item = self.slots[index]
+        const fresh = item.rank != 0 && now >= item.time && now - item.time < self.rules.idle
+        const reuse = fresh && alert.same(&item.key, key)
+        self.slots[index] = Slot { key: *key, busy: true, ..item }
+        Option.some(Choice { index, reuse })
+    }
+    pub fn release(self: &var Self, index: usize, now: u64) {
+        early index >= self.count || !self.slots[index].busy
+        self.rank += 1
+        self.slots[index] = Slot { time: now, rank: self.rank, busy: false, key: self.slots[index].key }
+    }
+    pub fn allow(self: &Self, uses: u64) -> bool {
+        uses < self.rules.uses
     }
 }

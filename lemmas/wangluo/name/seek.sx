@@ -141,6 +141,7 @@ Engine : Self {
         step
     }
     fn candidate(self: &var Self, store: &var Store) -> Step {
+        answer.set(store.slot, answer.ceiling)
         store.route.peer = 0
         store.route.round = 0
         store.route.depth = 0
@@ -163,6 +164,7 @@ Engine : Self {
         self.candidate(store)
     }
     pub fn start(self: &var Self, store: &var Store, name: &[u8], kind: dns.Kind) -> Step {
+        answer.set(store.slot, 0)
         self.want = kind
         self.cause = Cause.none
         store.route.next = 0
@@ -239,6 +241,7 @@ Engine : Self {
                 Option.some(record) => record
                 Option.none => break
             }
+            answer.bound(store.slot, row.slot.life)
             early row.slot.kind != dns.Kind.alias => self.save(store, answer.address(row.slot), Step.done)
             early !store.adopt(&buffer[row.alias.start..row.alias.end]) => self.broken(store)
             early self.want == dns.Kind.alias => self.finish()

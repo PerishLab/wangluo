@@ -138,3 +138,7 @@ pub fn shift(data: &var [u8], offset: usize) {
     }
     alert.wipe(&var data[rest..])
 }
+
+pub fn decode(wire: &var [u8], key: &var cipher.Key) -> cipher.Outcome {
+    key.unwrap(wire)
+}

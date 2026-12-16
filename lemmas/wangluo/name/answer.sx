@@ -80,3 +80,24 @@ pub fn load(slot: &[u8]) -> Option<text.Host> {
     early slot[0] != Shape.four.raw() => Option.none
     Option.some(text.Host { family: text.Family.four, four: endpoint.Four { octets }, six: endpoint.Six { segments } })
 }
+
+pub const room: usize = space + 4
+pub const ceiling: u32 = 3600
+
+pub fn life(slot: &[u8]) -> u32 {
+    switch head.long(slot, space) {
+        Option.some(value) => value
+        Option.none => 0
+    }
+}
+
+pub fn set(slot: &var [u8], value: u32) {
+    early slot.len() < room
+    early !head.store(slot, space, (value >> 16).as<u16>())
+    early !head.store(slot, space + 2, value.as<u16>())
+}
+
+pub fn bound(slot: &var [u8], value: u32) {
+    early value >= life(slot)
+    set(slot, value)
+}

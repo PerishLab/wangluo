@@ -3,7 +3,7 @@ import wangluo.secure.{alert, digest, hkdf, message, offer, state}
 import wangluo.trust.{chain, der}
 
 const empty: [u8; 32] = [0; 32]
-const blank: [u8; 64] = [0; 64]
+const cache: usize = 192
 const none: [u8; 0] = []
 const zero: u8 = 0
 const room: usize = 8192
@@ -18,11 +18,7 @@ struct Meta {
 }
 
 struct Store {
-    secret: [u8; 32]
-    nonce: [u8; 32]
-    session: [u8; 32]
-    alpn: [u8; 64]
-    resume: [u8; 32]
+    bytes: List<u8>
     age: u32
 }
 
@@ -48,7 +44,7 @@ Engine : Self {
     fn build(material: &[u8], suite: u16, flags: u8) -> Engine {
         Engine {
             meta: Meta { stage: alert.Stage.idle.raw(), suite, flags, count: 0, length: 0, alert: alert.Code.none.raw() },
-            store: Store { secret: empty, nonce: empty, session: empty, alpn: blank, resume: empty, age: 0 },
+            store: Store { bytes: List.filled(cache, zero), age: 0 },
             vault: Vault { data: List.filled(room, zero), host: 0, offer: 0, ticket: 0, shift: 0, ready: 0 },
             schedule: hkdf.Schedule.start(material),
             digest: digest.Digest.start(),
@@ -59,19 +55,16 @@ Engine : Self {
         Engine.build(&none, 0, 0)
     }
     pub fn resume(grant: state.Grant) -> Engine {
-        const good = grant.secret.len() == 32 && grant.label.len() > 0 && grant.label.len() <= 256
+        const good = grant.secret.len() == 32 && grant.label.len() > 0 && grant.label.len() <= state.capacity
         early !good || !alert.supported(grant.suite) => Engine.build(&none, 0, 64)
         let core = Engine.build(grant.secret, grant.suite, 8 | state.bit(grant.external, 32))
         grant.pack(&var core.vault.data[..room])
         core
     }
     pub fn wipe(self: &var Self) {
-        alert.wipe(&var self.store.secret)
-        alert.wipe(&var self.store.nonce)
-        alert.wipe(&var self.store.session)
-        alert.wipe(&var self.store.resume)
+        alert.wipe(&var self.store.bytes[..cache])
         self.store.age = 0
-        alert.wipe(&var self.vault.data[..776 + self.vault.ticket])
+        alert.wipe(&var self.vault.data[..room])
         self.vault.host = 0
         self.vault.offer = 0
         self.vault.ticket = 0
@@ -113,9 +106,9 @@ Engine : Self {
         early input.host.len() > 255 || input.alpn.len() > 255 => self.fail(alert.Code.inner.raw())
         const size = self.bind(offer.build(input, share, output), output)
         early size == 0 => self.fail(alert.Code.inner.raw())
-        alert.copy(input.secret, &var self.store.secret)
-        alert.copy(input.nonce, &var self.store.nonce)
-        alert.copy(input.session, &var self.store.session[..input.session.len()])
+        alert.copy(input.secret, &var self.store.bytes[..32])
+        alert.copy(input.nonce, &var self.store.bytes[32..64])
+        alert.copy(input.session, &var self.store.bytes[64..64 + input.session.len()])
         alert.copy(input.host, &var self.vault.data[..input.host.len()])
         alert.copy(input.alpn, &var self.vault.data[256..256 + input.alpn.len()])
         self.vault.host = input.host.len()
@@ -129,7 +122,7 @@ Engine : Self {
     }
     fn retry(self: &var Self, reply: offer.Reply, output: &var [u8]) -> state.Step {
         early !state.derive(&empty, 5, &var self.schedule) => self.fail(alert.Code.inner.raw())
-        const plan = offer.Input { host: &self.vault.data[..self.vault.host], alpn: &self.vault.data[256..256 + self.vault.offer], nonce: &self.store.nonce, secret: &self.store.secret, session: &self.store.session[..self.meta.count], token: &reply.token[..reply.count] }
+        const plan = offer.Input { host: &self.vault.data[..self.vault.host], alpn: &self.vault.data[256..256 + self.vault.offer], nonce: &self.store.bytes[32..64], secret: &self.store.bytes[..32], session: &self.store.bytes[64..64 + self.meta.count], token: &reply.token[..reply.count] }
         const size = self.bind(offer.build(plan, true, output), output)
         early size == 0 => self.fail(alert.Code.inner.raw())
         early !state.feed(&output[..size], &var self.digest) => self.fail(alert.Code.inner.raw())
@@ -145,8 +138,8 @@ Engine : Self {
         early resumed && !offered => self.fail(alert.Code.refused.raw())
         state.reset(offered && !resumed, &var self.schedule)
         let shared: [u8; 32] = empty
-        const agreed = exchange.agree(&self.store.secret, &reply.share, &var shared)
-        alert.wipe(&var self.store.secret)
+        const agreed = exchange.agree(&self.store.bytes[..32], &reply.share, &var shared)
+        alert.wipe(&var self.store.bytes[..32])
         early !agreed => self.fail(alert.Code.fault.raw())
         early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
         let hash: [u8; 32] = empty
@@ -160,7 +153,7 @@ Engine : Self {
         state.outcome(0, alert.Level.hand.raw(), state.Event.hand.raw(), self.meta.stage)
     }
     fn server(self: &var Self, raw: &[u8], output: &var [u8]) -> state.Step {
-        const reply = offer.parse(&raw[4..], &self.store.session[..self.meta.count], (self.meta.flags & 2) != 0)
+        const reply = offer.parse(&raw[4..], &self.store.bytes[64..64 + self.meta.count], (self.meta.flags & 2) != 0)
         early reply.alert != alert.Code.none.raw() => self.fail(reply.alert)
         early (reply.flags & offer.Flag.retry.raw()) == 0 => self.agree(raw, reply)
         early (self.meta.flags & 4) != 0 => self.fail(alert.Code.wrong.raw())
@@ -171,7 +164,7 @@ Engine : Self {
     fn sealed(self: &var Self, raw: &[u8]) -> state.Step {
         const detail = message.sealed(&raw[4..], (self.meta.flags & 1) != 0, &self.vault.data[256..256 + self.vault.offer])
         early !detail.valid => self.fail(detail.alert)
-        alert.copy(&detail.alpn[..detail.length], &var self.store.alpn[..detail.length])
+        alert.copy(&detail.alpn[..detail.length], &var self.store.bytes[96..96 + detail.length])
         self.meta.length = detail.length
         early !state.feed(raw, &var self.digest) => self.fail(alert.Code.inner.raw())
         self.meta.stage = state.stage((self.meta.flags & 16) != 0)
@@ -233,7 +226,7 @@ Engine : Self {
         early width + 776 > room => self.fail(alert.Code.decode.raw())
         const base = state.pick(3, &self.schedule)
         const secret = hkdf.Seed.from(&base).ticket(&body[parsed.nonce.start..parsed.nonce.end])
-        alert.copy(&secret, &var self.store.resume)
+        alert.copy(&secret, &var self.store.bytes[160..cache])
         alert.copy(&body[parsed.body.start..parsed.body.end], &var self.vault.data[776..776 + width])
         self.store.age = parsed.age
         self.vault.shift = parsed.shift
@@ -287,19 +280,21 @@ Engine : Self {
         state.pick(2, &self.schedule)
     }
     pub fn key(self: &Self) -> [u8; 32] {
-        self.store.resume
+        let raw = empty
+        raw.copy(&self.store.bytes[160..cache])
+        raw
     }
     pub fn ticket(self: &Self, output: &var [u8]) -> state.Ticket {
         early self.vault.ready == 0 || output.len() < self.vault.ticket => state.Ticket { valid: false, life: 0, shift: 0, length: self.vault.ticket, secret: empty }
         alert.copy(&self.vault.data[776..776 + self.vault.ticket], &var output[..self.vault.ticket])
-        state.Ticket { valid: true, life: self.store.age, shift: self.vault.shift, length: self.vault.ticket, secret: self.store.resume }
+        state.Ticket { valid: true, life: self.store.age, shift: self.vault.shift, length: self.vault.ticket, secret: self.key() }
     }
     pub fn status(self: &Self) -> state.Status {
-        state.Status { stage: self.meta.stage, suite: self.meta.suite, alert: self.meta.alert, age: self.store.age }
+        state.Status { resumed: (self.meta.flags & 16) != 0, stage: self.meta.stage, suite: self.meta.suite, alert: self.meta.alert, age: self.store.age }
     }
     pub fn alpn(self: &Self, output: &var [u8]) -> usize {
         early output.len() < self.meta.length => 0
-        alert.copy(&self.store.alpn[..self.meta.length], &var output[..self.meta.length])
+        alert.copy(&self.store.bytes[96..96 + self.meta.length], &var output[..self.meta.length])
         self.meta.length
     }
 }

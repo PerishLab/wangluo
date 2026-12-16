@@ -3,58 +3,23 @@ import wangluo.secure.alert
 
 const room: usize = 65536
 const cap: usize = 2048
-const dirty: u8 = 1
 const folded: u8 = 2
 const dead: u8 = 4
 const empty: [u8; 32] = [0; 32]
 
 pub struct Digest {
-    prefix: List<u8>
+    slot: hash.Hash
     used: usize
-    slots: [hash.Hash; 4]
-    taken: usize
-    last: List<u8>
     flags: u8
-}
-
-fn fresh() -> [hash.Hash; 4] {
-    [
-        hash.Hash.start(),
-        hash.Hash.start(),
-        hash.Hash.start(),
-        hash.Hash.start(),
-    ]
 }
 
 fn feed(slot: &var hash.Hash, data: &[u8]) {
     slot.update(data)
 }
 
-fn close(slot: &var hash.Hash) -> [u8; 32] {
-    slot.finish()
-}
-
-fn clear(slot: &var hash.Hash) {
-    let out = slot.finish()
-    alert.wipe(&var out)
-}
-
-fn snap(bytes: &[u8]) -> [u8; 32] {
-    let out = empty
-    alert.copy(bytes, &var out)
-    out
-}
-
 Digest : Self {
     pub fn start() -> Digest {
-        Digest {
-            prefix: List.filled(cap, empty[0]),
-            used: 0,
-            slots: fresh(),
-            taken: 0,
-            last: List.filled(32, empty[0]),
-            flags: dirty,
-        }
+        Digest { slot: hash.Hash.start(), used: 0, flags: 0 }
     }
     pub fn again(self: &Self) -> bool {
         (self.flags & folded) != 0
@@ -63,87 +28,37 @@ Digest : Self {
         self.flags = dead
         false
     }
-    fn stream(self: &var Self, data: &[u8]) {
-        for index in self.taken..4 {
-            feed(&var self.slots[index], data)
-        }
-    }
-    fn consume(self: &var Self) -> Option<[u8; 32]> {
-        early self.taken >= 4 => Option.none
-        const slot = self.taken
-        self.taken += 1
-        Option.some(close(&var self.slots[slot]))
-    }
-    fn store(self: &var Self, data: &[u8], next: usize) -> bool {
-        alert.copy(data, &var self.prefix[self.used..next])
-        self.used = next
-        self.flags = self.flags | dirty
-        true
-    }
-    fn arm(self: &var Self, data: &[u8], next: usize) -> bool {
-        for index in self.taken..4 {
-            feed(&var self.slots[index], &self.prefix[..self.used])
-            feed(&var self.slots[index], data)
-        }
-        self.used = next
-        self.flags = self.flags | dirty
-        true
-    }
     pub fn update(self: &var Self, data: &[u8]) -> bool {
-        early (self.flags & dead) != 0 => false
-        early data.len() == 0 => true
-        const next = self.used + data.len()
-        early next > room => self.fail()
-        early next <= cap => self.store(data, next)
-        early self.used <= cap => self.arm(data, next)
-        self.stream(data)
-        self.used = next
-        self.flags = self.flags | dirty
+        early self.flags == dead => false
+        early data.len() > room - self.used => self.fail()
+        feed(&var self.slot, data)
+        self.used += data.len()
         true
-    }
-    fn take(self: &var Self) -> Option<[u8; 32]> {
-        early self.used <= cap => Option.some(hash.digest(&self.prefix[..self.used]))
-        self.consume()
     }
     pub fn current(self: &var Self) -> Option<[u8; 32]> {
-        early (self.flags & dead) != 0 => Option.none
-        early (self.flags & dirty) == 0 => Option.some(snap(&self.last))
-        const found = self.take()?
-        self.flags = self.flags & (dirty ^ 0xff)
-        alert.copy(&found, &var self.last)
-        Option.some(found)
+        early self.flags == dead => Option.none
+        let copy = self.slot
+        Option.some(copy.finish())
     }
     pub fn peek(self: &Self, extra: &[u8]) -> Option<[u8; 32]> {
-        early (self.flags & dead) != 0 || self.used > cap => Option.none
-        let state = hash.Hash.start()
-        state.update(&self.prefix[..self.used])
-        state.update(extra)
-        Option.some(state.finish())
+        early self.flags == dead || self.used > cap => Option.none
+        let copy = self.slot
+        copy.update(extra)
+        Option.some(copy.finish())
     }
     pub fn pivot(self: &var Self) -> bool {
-        early (self.flags & (folded | dead)) != 0 || self.used > cap => false
+        early self.flags != 0 || self.used > cap => false
         const prior = switch self.current() {
             Option.some(found) => found
             Option.none => empty
         }
-        early (self.flags & (dead | dirty)) != 0 => false
-        alert.wipe(&var self.prefix[..self.used])
         const head: [u8; 4] = [alert.Form.digest.raw(), 0, 0, alert.Size.hash.raw().as<u8>()]
-        alert.copy(&head, &var self.prefix[..4])
-        alert.copy(&prior, &var self.prefix[4..36])
-        self.used = 36
-        self.flags = folded | dirty
-        true
+        *self = Digest.start()
+        self.flags = folded
+        self.update(&head) && self.update(&prior)
     }
     pub fn wipe(self: &var Self) {
-        const kept = pick(self.used > cap, cap, self.used)
-        alert.wipe(&var self.prefix[..kept])
-        alert.wipe(&var self.last)
-        for index in self.taken..4 {
-            clear(&var self.slots[index])
-        }
-        self.used = 0
-        self.taken = 4
+        *self = Digest.start()
         self.flags = dead
     }
 }

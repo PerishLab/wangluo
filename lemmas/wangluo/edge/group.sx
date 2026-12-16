@@ -1,0 +1,100 @@
+import wangluo.client.{pool, port, resolve, ticket, uri}
+import wangluo.edge.{meter, session}
+import wangluo.name.cache
+
+pub view Group {
+    pub slots: &var [session.Session]
+    bank: pool.Bank
+    names: &var cache.Cache
+}
+
+view Lease {
+    slot: &var session.Session
+}
+
+fn stamp(clock: &var port.Meter) -> Option<u64> {
+    clock.steady()
+}
+
+fn choose(bank: &var pool.Bank, link: session.Link, now: u64) -> Option<pool.Choice> {
+    const key = ticket.bind(link.host, link.port, link.alpn, link.roots)
+    bank.acquire(&key, now)
+}
+
+fn release(bank: &var pool.Bank, index: usize, now: u64) {
+    bank.release(index, now)
+}
+
+fn lookup(names: &var cache.Cache, link: session.Link, clock: &var port.Meter, now: u64) -> resolve.Result {
+    switch names.get(link.host, now) {
+        Option.some(host) => resolve.Result { host, life: 0, error: port.Error.none.raw() }
+        Option.none => {
+            const found = session.locate(clock, link.host, link.due)
+            early found.error != port.Error.none.raw() || found.life == 0 => found
+            names.put(link.host, cache.Value { host: found.host, life: found.life }, now)
+            found
+        }
+    }
+}
+
+Lease : Self {
+    fn reuse(self: Self, origin: uri.Origin, bank: &pool.Bank) -> bool {
+        early !self.slot.ready() || !bank.allow(self.slot.uses()) => false
+        self.slot.probe() && self.slot.reuse(origin)
+    }
+    fn close(self: Self, due: u64) {
+        early !self.slot.ready()
+        self.slot.close(due)
+    }
+    fn start(self: Self, clock: &var port.Meter, dial: pool.Dial) -> u8 {
+        self.slot.redial(clock, dial)
+    }
+}
+
+Group : Self {
+    pub fn create(slots: &var [session.Session], names: &var cache.Cache, rules: pool.Rules) -> Group {
+        const bank = pool.Bank.create(slots.len(), rules)
+        Group { slots, bank, names }
+    }
+    fn fail(self: &var Self, index: usize, error: u8) -> Result<usize, u8> {
+        release(&var self.bank, index, 0)
+        Result.err(error)
+    }
+    fn open(self: &var Self, clock: &var port.Meter, link: session.Link, now: u64) -> Result<usize, u8> {
+        const choice = switch choose(&var self.bank, link, now) {
+            Option.some(value) => value
+            Option.none => pool.Choice { index: pool.capacity, reuse: false }
+        }
+        const index = choice.index
+        early index == pool.capacity => Result.err(port.Error.space.raw())
+        const origin = uri.Origin { host: link.host, port: link.port }
+        early choice.reuse && (Lease { slot: &var self.slots[index] }).reuse(origin, &self.bank) => Result.ok(index)
+        (Lease { slot: &var self.slots[index] }).close(link.due)
+        const found = lookup(self.names, link, clock, now)
+        early found.error != port.Error.none.raw() => self.fail(index, found.error)
+        const address = port.Address { host: found.host, port: link.port }
+        const dial = pool.Dial { host: link.host, address, alpn: link.alpn, roots: link.roots, due: link.due }
+        const code = (Lease { slot: &var self.slots[index] }).start(clock, dial)
+        early code != port.Error.none.raw() => self.fail(index, code)
+        Result.ok(index)
+    }
+    pub fn acquire(self: &var Self, link: session.Link) -> Result<usize, u8> {
+        early link.host.len() == 0 || link.port == 0 => Result.err(port.Error.invalid.raw())
+        let clock = meter.Meter.open()
+        switch stamp(&var clock) {
+            Option.some(now) => {
+                early link.due > 0 && now >= link.due => Result.err(port.Error.expired.raw())
+                self.open(&var clock, link, now)
+            }
+            Option.none => Result.err(port.Error.clock.raw())
+        }
+    }
+    pub fn release(self: &var Self, index: usize) {
+        let clock = meter.Meter.open()
+        const now = switch stamp(&var clock) {
+            Option.some(value) => value
+            Option.none => 0
+        }
+        release(&var self.bank, index, now)
+    }
+}
