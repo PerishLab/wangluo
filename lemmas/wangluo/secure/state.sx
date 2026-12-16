@@ -50,6 +50,7 @@ pub struct Step {
 Step : Copy {}
 
 pub struct Status {
+    pub resumed: bool
     pub stage: u8
     pub suite: u16
     pub alert: u8
@@ -57,6 +58,8 @@ pub struct Status {
 }
 
 Status : Copy {}
+
+pub const capacity: usize = 1024
 
 pub struct Ticket {
     pub valid: bool
@@ -130,7 +133,7 @@ Entry : Self {
         const width = alert.load(self.data, 512).into<usize>()
         const age = alert.quad(&self.data[514..518])
         const size = self.size
-        early size < 50 || width == 0 || width > 256 => 0
+        early size < 50 || width == 0 || width > capacity => 0
         const added = 47 + width
         early size + added > output.len() => 0
         const mark = 47 + output[38].into<usize>()

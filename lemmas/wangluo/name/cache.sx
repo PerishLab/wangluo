@@ -1,0 +1,71 @@
+import wangluo.endpoint
+import wangluo.name.{answer, label, text}
+
+const size: usize = 16
+const zero: u8 = 0
+const second: u64 = 1000000000
+
+struct Entry {
+    used: usize
+    host: text.Host
+    born: u64
+    span: u64
+}
+
+Entry : Copy {}
+
+pub struct Value {
+    pub host: text.Host
+    pub life: u32
+}
+
+Value : Copy {}
+
+pub struct Cache {
+    names: List<u8>
+    slots: [Entry; size]
+    next: usize
+}
+
+fn span(life: u32) -> u64 {
+    early life > answer.ceiling => answer.ceiling.into<u64>() * second
+    life.into<u64>() * second
+}
+
+Cache : Self {
+    pub fn create() -> Cache {
+        const host = text.Host { family: text.Family.four, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
+        const empty = Entry { used: 0, host, born: 0, span: 0 }
+        Cache { names: List.filled(size * label.limit, zero), slots: [empty; size], next: 0 }
+    }
+    fn locate(self: &var Self, name: &[u8], now: u64) -> usize {
+        let free = size
+        for index in 0..size {
+            const start = index * label.limit
+            const item = self.slots[index]
+            const stale = item.used == 0 || now < item.born || now - item.born >= item.span
+            early !stale && text.equal(&self.names[start..start + item.used], name) => index
+            early !stale => continue
+            self.slots[index] = Entry { used: 0, ..item }
+            free = index
+        }
+        early free == size => self.next
+        free
+    }
+    pub fn get(self: &var Self, name: &[u8], now: u64) -> Option<text.Host> {
+        early name.len() == 0 => Option.none
+        const index = self.locate(name, now)
+        const start = index * label.limit
+        const item = self.slots[index]
+        early !text.equal(&self.names[start..start + item.used], name) => Option.none
+        Option.some(item.host)
+    }
+    pub fn put(self: &var Self, name: &[u8], value: Value, now: u64) {
+        early name.len() == 0 || name.len() > label.limit
+        const index = self.locate(name, now)
+        const start = index * label.limit
+        self.names[start..start + name.len()].copy(name)
+        self.slots[index] = Entry { used: name.len(), host: value.host, born: now, span: span(value.life) }
+        self.next = (index + 1) % size
+    }
+}

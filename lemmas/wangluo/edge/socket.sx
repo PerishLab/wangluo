@@ -185,6 +185,26 @@ fn drop(done: Result<usize, Fault>) {
 }
 
 Stream : Self {
+    pub fn spare() -> Result<Stream, u8> {
+        switch net.open(net.Kind.stream) {
+            Result.ok(socket) => Result.ok(Stream { socket, family: 4, state: State.opened.raw() })
+            Result.err(fault) => Result.err(map(fault, port.Error.connect.raw()))
+        }
+    }
+    pub fn replace(self: &var Self, wire: Stream) {
+        self.socket.drop()
+        *self = wire
+    }
+    pub fn probe(self: &var Self) -> bool {
+        early !self.live() => false
+        let byte: [u8; 1] = [0; 1]
+        const quiet = switch net.read(&var self.socket, &var byte, 0) {
+            Result.ok(count) => false
+            Result.err(fault) => busy(fault)
+        }
+        drop(net.free(&var self.socket))
+        quiet
+    }
     pub fn open(target: port.Address) -> Result<Stream, u8> {
         switch net.open(kind(target, false)) {
             Result.ok(socket) => Result.ok(Stream { socket, family: family(target), state: State.opened.raw() })

@@ -25,6 +25,7 @@ Plan : Copy {}
 
 pub struct Result {
     pub host: text.Host
+    pub life: u32
     pub error: u8
 }
 
@@ -62,11 +63,11 @@ struct Pump {
 
 fn bad(error: u8) -> Result {
     const empty = text.Host { family: text.Family.four, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }
-    Result { host: empty, error }
+    Result { host: empty, life: 0, error }
 }
 
 fn good(item: text.Host) -> Result {
-    Result { host: item, error: port.Error.none.raw() }
+    Result { host: item, life: 0, error: port.Error.none.raw() }
 }
 
 fn active(step: seek.Step) -> bool {
@@ -75,7 +76,7 @@ fn active(step: seek.Step) -> bool {
 
 fn finish(store: &seek.Store) -> Result {
     switch store.host() {
-        Option.some(item) => good(item)
+        Option.some(item) => Result { host: item, life: answer.life(store.slot), error: port.Error.none.raw() }
         Option.none => bad(port.Error.resolve.raw())
     }
 }
@@ -192,14 +193,14 @@ Pump : Self {
     fn run(self: &var Self, task: Task, channel: &var port.Packet, meter: &var port.Meter) -> Result {
         let name = List.filled(label.limit, zero)
         let trail = List.filled(seek.space, zero)
-        let slot = List.filled(answer.space, zero)
+        let slot = List.filled(answer.room, zero)
         const route = seek.Route { depth: 0, next: 0, peer: 0, round: 0, stream: 0 }
         let store = seek.Store {
             name: &var name[..label.limit],
             trail: &var trail[..seek.space],
             used: 0,
             tail: 0,
-            slot: &var slot[..answer.space],
+            slot: &var slot[..answer.room],
             route,
         }
         let engine = seek.Engine {

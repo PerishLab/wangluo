@@ -1,0 +1,71 @@
+import wangluo.name.text
+import wangluo.trust.{certificate, der, extend}
+
+const factor: usize = 257
+const mask: usize = 0xffffffff
+
+fn key(data: &[u8], name: der.Span) -> usize {
+    let code: usize = 0
+    for at in name.start..name.end {
+        code = (code * factor + text.fold(data[at]).into<usize>()) & mask
+    }
+    code
+}
+
+pub fn room(count: usize) -> usize {
+    count * 2 + 1
+}
+
+fn insert(table: &var [der.Span], used: usize, span: der.Span, code: usize) {
+    const base = table[0].start + 1
+    let at = used
+    loop {
+        early at == 0 || table[at].start <= code => break
+        table[at + 1] = table[at]
+        table[base + at] = table[base + at - 1]
+        at -= 1
+    }
+    table[at + 1] = der.Span { start: code, end: code }
+    table[base + at] = span
+}
+
+pub fn build(data: &[u8], spans: &[der.Span], table: &var [der.Span]) -> bool {
+    early spans.len() == 0 || table.len() < room(spans.len()) => false
+    table[0] = der.Span { start: spans.len(), end: 0 }
+    for at in 0..spans.len() {
+        const span = spans[at]
+        early span.start >= span.end || span.end > data.len() => false
+        const root = &data[span.start..span.end]
+        const result = certificate.parse(root)
+        early result.state != extend.Status.valid.raw() => false
+        insert(table, at, span, key(root, result.certificate.identity.owner))
+    }
+    true
+}
+
+fn lower(keys: &[der.Span], code: usize) -> usize {
+    let start: usize = 0
+    let end = keys.len()
+    loop {
+        early start >= end => break start
+        const mid = start + (end - start) / 2
+        const less = keys[mid].start < code
+        early less && advance(&var start, mid) => continue
+        end = mid
+    }
+}
+
+fn advance(start: &var usize, mid: usize) -> bool {
+    *start = mid + 1
+    true
+}
+
+pub fn find(table: &[der.Span], data: &[u8], name: der.Span) -> der.Span {
+    early table.len() == 0 || table[0].end != 0 => der.Span { start: 0, end: table.len() }
+    const count = table[0].start
+    early count > table.len() || table.len() != room(count) => der.Span { start: 0, end: 0 }
+    const base = count + 1
+    const keys = &table[1..base]
+    const code = key(data, name)
+    der.Span { start: base + lower(keys, code), end: base + lower(keys, code + 1) }
+}

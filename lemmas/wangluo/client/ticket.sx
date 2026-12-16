@@ -1,0 +1,91 @@
+import enigma.hash
+import wangluo.secure.{alert, state, tls}
+import wangluo.trust.chain
+
+const week: u32 = 604800
+const second: u64 = 1000000000
+const milli: u64 = 1000000
+const width: usize = 32
+const split: usize = state.capacity + width
+const room: usize = split + width
+
+pub struct Pass {
+    bytes: List<u8>
+    life: u32
+    shift: u32
+    length: usize
+    suite: u16
+    born: u64
+}
+
+pub fn bind(host: &[u8], port: u16, alpn: &[u8], roots: chain.Bundle) -> [u8; 32] {
+    let digest = hash.Hash.start()
+    let header: [u8; 6] = [0; 6]
+    alert.store(port, &var header, 0)
+    alert.store(host.len().as<u16>(), &var header, 2)
+    alert.store(alpn.len().as<u16>(), &var header, 4)
+    digest.update(&header)
+    digest.update(host)
+    digest.update(alpn)
+    for at in 0..roots.spans.len() {
+        const span = roots.spans[at]
+        early span.start >= span.end || span.end > roots.data.len() => continue
+        digest.update(&roots.data[span.start..span.end])
+    }
+    digest.finish()
+}
+
+Pass : Self {
+    pub fn create() -> Pass {
+        const zero: u8 = 0
+        Pass { bytes: List.filled(room, zero), life: 0, shift: 0, length: 0, suite: 0, born: 0 }
+    }
+    pub fn wipe(self: &var Self) {
+        alert.wipe(&var self.bytes[..split])
+        self.life = 0
+        self.shift = 0
+        self.length = 0
+        self.suite = 0
+    }
+    pub fn save(self: &var Self, event: u8, core: &tls.Client) {
+        early (event & state.Event.ticket.raw()) == 0
+        self.wipe()
+        const note = core.ticket(&var self.bytes[..state.capacity])
+        early !note.valid || note.life == 0 || note.life > week
+        self.life = note.life
+        self.shift = note.shift
+        self.length = note.length
+        self.bytes[state.capacity..split].copy(&note.secret)
+        self.suite = core.status().suite
+    }
+    pub fn match(self: &Self, key: &[u8; 32]) -> bool {
+        alert.same(&self.bytes[split..room], key)
+    }
+    pub fn begin(self: &var Self, key: &[u8; 32], now: u64) -> tls.Client {
+        const core = self.resume(key, now)
+        self.wipe()
+        self.born = now
+        self.bytes[split..room].copy(key)
+        core
+    }
+    pub fn valid(self: &Self, now: u64) -> bool {
+        early self.life == 0 || now < self.born => false
+        now - self.born < self.life.into<u64>() * second
+    }
+    fn resume(self: &Self, key: &[u8; 32], now: u64) -> tls.Client {
+        early !self.match(key) || !self.valid(now) => tls.Client.start()
+        const mask: u64 = 0xffffffff
+        const elapsed = (now - self.born) / milli
+        const age = ((elapsed + self.shift.into<u64>()) & mask).as<u32>()
+        const grant = state.Grant { secret: &self.bytes[state.capacity..split], label: &self.bytes[..self.length], age, suite: self.suite, external: false }
+        tls.Client.resume(grant)
+    }
+}
+
+pub fn capture(pass: &var Pass, event: u8, core: &tls.Client) {
+    pass.save(event, core)
+}
+
+pub fn begin(pass: &var Pass, key: &[u8; 32], now: u64, core: &var tls.Client) {
+    *core = pass.begin(key, now)
+}

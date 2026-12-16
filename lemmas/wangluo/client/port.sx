@@ -155,3 +155,16 @@ pub fn clock(meter: &var Meter, output: &var [u8]) -> Option<usize> {
     const date = epoch(now)?
     stamp.format(date, output)
 }
+
+pub fn flush(wire: &var Wire, data: &[u8], due: u64) -> u8 {
+    const turns: usize = 128
+    let at: usize = 0
+    for step in 0..turns {
+        early at >= data.len() => Error.none.raw()
+        const wrote = wire.write(&data[at..], due)
+        early wrote.error != Error.none.raw() => wrote.error
+        early wrote.count == 0 => Error.closed.raw()
+        at += wrote.count
+    }
+    pick(at == data.len(), Error.none.raw(), Error.closed.raw())
+}

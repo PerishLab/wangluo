@@ -4,6 +4,8 @@ import wangluo.secure.alert
 const cap: usize = 320
 const bound: usize = 249
 const dead: u8 = 0xff
+const room: usize = 160
+const byte: u8 = 0
 
 pub view Seed {
     pub bytes: &[u8]
@@ -32,11 +34,7 @@ pub struct Secrets {
 Secrets : Copy {}
 
 pub struct Schedule {
-    current: [u8; 32]
-    client: [u8; 32]
-    server: [u8; 32]
-    token: [u8; 32]
-    resume: [u8; 32]
+    bytes: List<u8>
     level: u8
 }
 
@@ -134,43 +132,44 @@ fn sign(current: &[u8], label: &[u8], digest: &[u8]) -> [u8; 32] {
 }
 
 Schedule : Self {
+    fn read(self: &Self, start: usize) -> [u8; 32] {
+        let out: [u8; 32] = [0; 32]
+        out.copy(&self.bytes[start..start + 32])
+        out
+    }
     pub fn start(material: &[u8]) -> Schedule {
-        Schedule {
-            current: extract(material),
-            client: [0; 32],
-            server: [0; 32],
-            token: [0; 32],
-            resume: [0; 32],
-            level: alert.Level.initial.raw(),
-        }
+        let bytes = List.filled(room, byte)
+        const initial = extract(material)
+        bytes[..32].copy(&initial)
+        Schedule { bytes, level: alert.Level.initial.raw() }
     }
     pub fn reset(self: &var Self) {
         early self.level == dead
         const none: [u8; 0] = []
         const fresh = extract(&none)
-        alert.copy(&fresh, &var self.current)
-        alert.wipe(&var self.client)
-        alert.wipe(&var self.server)
-        alert.wipe(&var self.token)
-        alert.wipe(&var self.resume)
+        alert.copy(&fresh, &var self.bytes[..32])
+        alert.wipe(&var self.bytes[32..64])
+        alert.wipe(&var self.bytes[64..96])
+        alert.wipe(&var self.bytes[96..128])
+        alert.wipe(&var self.bytes[128..160])
         self.level = alert.Level.initial.raw()
     }
     pub fn clear(self: &var Self) {
         early self.level != alert.Level.early.raw()
-        alert.wipe(&var self.client)
+        alert.wipe(&var self.bytes[32..64])
         self.level = alert.Level.initial.raw()
     }
     pub fn binder(self: &Self, external: bool, digest: &[u8]) -> [u8; 32] {
         const resume: [u8; 10] = [114, 101, 115, 32, 98, 105, 110, 100, 101, 114]
         const outer: [u8; 10] = [101, 120, 116, 32, 98, 105, 110, 100, 101, 114]
-        early external => sign(&self.current, &outer, digest)
-        sign(&self.current, &resume, digest)
+        early external => sign(&self.bytes[..32], &outer, digest)
+        sign(&self.bytes[..32], &resume, digest)
     }
     pub fn early(self: &var Self, digest: &[u8]) -> bool {
         const zero: [u8; 11] = [99, 32, 101, 32, 116, 114, 97, 102, 102, 105, 99]
         early self.level != alert.Level.initial.raw() => false
-        const value = Seed.from(&self.current).label(&zero, digest)
-        alert.copy(&value, &var self.client)
+        const value = Seed.from(&self.bytes[..32]).label(&zero, digest)
+        alert.copy(&value, &var self.bytes[32..64])
         self.level = alert.Level.early.raw()
         true
     }
@@ -180,16 +179,16 @@ Schedule : Self {
         const second: [u8; 12] = [115, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99]
         early self.level != alert.Level.initial.raw() && self.level != alert.Level.early.raw() => false
         const blank = empty()
-        let next = Seed.from(&self.current).label(&derived, &blank)
+        let next = Seed.from(&self.bytes[..32]).label(&derived, &blank)
         const state = derive.Small.extract(&next, shared)
         alert.wipe(&var next)
         let current = state.bytes()
-        alert.copy(&current, &var self.current)
+        alert.copy(&current, &var self.bytes[..32])
         const client = Seed.from(&current).label(&first, digest)
         const server = Seed.from(&current).label(&second, digest)
         alert.wipe(&var current)
-        alert.copy(&client, &var self.client)
-        alert.copy(&server, &var self.server)
+        alert.copy(&client, &var self.bytes[32..64])
+        alert.copy(&server, &var self.bytes[64..96])
         self.level = alert.Level.hand.raw()
         true
     }
@@ -201,38 +200,38 @@ Schedule : Self {
         early self.level != alert.Level.hand.raw() => false
         const blank = empty()
         const zeros: [u8; 32] = [0; 32]
-        let next = Seed.from(&self.current).label(&derived, &blank)
+        let next = Seed.from(&self.bytes[..32]).label(&derived, &blank)
         const state = derive.Small.extract(&next, &zeros)
         alert.wipe(&var next)
         let current = state.bytes()
-        alert.copy(&current, &var self.current)
+        alert.copy(&current, &var self.bytes[..32])
         const client = Seed.from(&current).label(&third, digest)
         const server = Seed.from(&current).label(&fourth, digest)
         const token = Seed.from(&current).label(&outer, digest)
         alert.wipe(&var current)
-        alert.copy(&client, &var self.client)
-        alert.copy(&server, &var self.server)
-        alert.copy(&token, &var self.token)
+        alert.copy(&client, &var self.bytes[32..64])
+        alert.copy(&server, &var self.bytes[64..96])
+        alert.copy(&token, &var self.bytes[96..128])
         self.level = alert.Level.live.raw()
         true
     }
     pub fn finish(self: &var Self, digest: &[u8]) -> bool {
         const master: [u8; 10] = [114, 101, 115, 32, 109, 97, 115, 116, 101, 114]
         early self.level != alert.Level.live.raw() => false
-        const value = Seed.from(&self.current).label(&master, digest)
-        alert.copy(&value, &var self.resume)
+        const value = Seed.from(&self.bytes[..32]).label(&master, digest)
+        alert.copy(&value, &var self.bytes[128..160])
         true
     }
     pub fn step(self: &var Self, sender: bool) {
         const shift: [u8; 11] = [116, 114, 97, 102, 102, 105, 99, 32, 117, 112, 100]
         const none: [u8; 0] = []
         early sender => self.roll(&shift, &none)
-        const next = Seed.from(&self.server).label(&shift, &none)
-        alert.copy(&next, &var self.server)
+        const next = Seed.from(&self.bytes[64..96]).label(&shift, &none)
+        alert.copy(&next, &var self.bytes[64..96])
     }
     fn roll(self: &var Self, shift: &[u8], none: &[u8]) {
-        const next = Seed.from(&self.client).label(shift, none)
-        alert.copy(&next, &var self.client)
+        const next = Seed.from(&self.bytes[32..64]).label(shift, none)
+        alert.copy(&next, &var self.bytes[32..64])
     }
     pub fn advance(self: &var Self, sender: bool) -> [u8; 32] {
         self.step(sender)
@@ -241,39 +240,35 @@ Schedule : Self {
     pub fn secrets(self: &Self, suite: u16) -> Secrets {
         const level = self.stage()
         Secrets {
-            client: self.client,
-            server: self.server,
+            client: self.read(32),
+            server: self.read(64),
             level,
             suite,
             ready: level != alert.Level.initial.raw(),
         }
     }
     pub fn client(self: &Self) -> [u8; 32] {
-        self.client
+        self.read(32)
     }
     pub fn server(self: &Self) -> [u8; 32] {
-        self.server
+        self.read(64)
     }
     pub fn pick(self: &Self, sender: bool) -> [u8; 32] {
-        early sender => self.client
-        self.server
+        early sender => self.read(32)
+        self.read(64)
     }
     pub fn token(self: &Self) -> [u8; 32] {
-        self.token
+        self.read(96)
     }
     pub fn resume(self: &Self) -> [u8; 32] {
-        self.resume
+        self.read(128)
     }
     pub fn stage(self: &Self) -> u8 {
         early self.level == dead => alert.Level.initial.raw()
         self.level
     }
     pub fn wipe(self: &var Self) {
-        alert.wipe(&var self.current)
-        alert.wipe(&var self.client)
-        alert.wipe(&var self.server)
-        alert.wipe(&var self.token)
-        alert.wipe(&var self.resume)
+        alert.wipe(&var self.bytes[..room])
         self.level = dead
     }
 }
