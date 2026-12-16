@@ -29,7 +29,4 @@ lemmas = ["wangluo"]
 
 [release.specs]
 source = "https://specs.wangluo.perish.uk"
-version = "v0.2.0"
-
-[release.specs.issues]
-20 = "8dcf08e661c559eb056cc1fe216b71fef44f8183658fa19a000354bde62ef6cc"
+version = "v0.2.1"
