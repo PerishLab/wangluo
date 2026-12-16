@@ -1,6 +1,6 @@
 # Wangluo
 
-`perish/wangluo` 是 Simplex 的现代在线传输协议栈与非阻塞网络客户端 Lemma。协议帧与证书核验采用纯 `.sx` Sans-I/O 状态机，最外层在线会话咬合宿主非阻塞 Socket Reactor 与 `.race(Deadline)`。
+`perish/wangluo` 是 Simplex 的现代在线传输协议栈、非阻塞客户端与 HTTP/1.1 服务端 Lemma。协议帧与证书核验采用纯 `.sx` Sans-I/O 状态机，最外层在线会话咬合宿主非阻塞 Socket Reactor 与 `.race(Deadline)`。
 
 ## 分层边界
 
@@ -10,6 +10,7 @@
 | `trust` (X.509 / WebPKI) | 严格 ASN.1 DER 解析、PEM 信任锚、证书链有界验签及 SAN/EKU 核验 | 纯内存确定性计算（编码消费 `perish/wenzi`，验签消费 `perish/enigma`） |
 | TLS 1.3 | 唯 TLS 1.3 Sans-I/O 记录层与握手状态机（拒止 TLS `<= 1.2`） | 纯内存状态推进（随机数经受控注入） |
 | HTTP / SSE / SigV4 | HTTP/1.1 分块流式编解码、SSE 事件帧流与 AWS S3 SigV4 签名 | 纯内存确定性计算（编码消费 `perish/wenzi`） |
+| HTTP/1.1 Server | 有界长连接、请求切片、响应编码与 SSE 推送 | 协议与槽位调度保持纯内存计算 |
 | Reactor Session | 三端非阻塞套接字连接、超时竞速与端到端 HTTPS/SSE/S3 会话 | 唯一接触宿主 `net`、`clock`、`entropy` 的外层适配面 |
 
 外部单元测试与协议向量归档于 [Wangluo 规格源](https://specs.wangluo.perish.uk)。
@@ -85,6 +86,15 @@
 | `wire.http` | 端到端 Sans-I/O HTTP/1.1 响应客户端状态机（跳过有界 `1xx` 中间响应、流式交付定长/分块/EOF 消息体、仅在完整读尽且协议允许保活时返回 `reuse = true` 并支持同连接连续复用） |
 | `wire.sse` | WHATWG SSE（`text/event-stream`）增量读取器（跨分片 UTF-8 BOM 跳过、完整处理 `CRLF`/`LF`/独立 `CR` 且跨片 `\r`\|`\n` 零双触发、注释忽略、单前导空格剥离、多行 `data:` 拼接、跨事件持久 `last_event_id`、`retry` 与 `[DONE]` 判定） |
 
+### `server/`（HTTP/1.1 服务端）
+
+`reader.Reader.create(size, limits)` 为每条连接分配一次环形缓冲区、首部索引、跨窗口暂存区与分块控制行缓冲区。环容量取不超过 `size` 的最大二次幂。`policy.Limits` 的 `line`、`bytes` 分别限制请求行与首部块（各含行尾，首部块含结束空行，上限各 16 KiB），`count` 最多 64 项，`body` 按解码后的正文总字节计。
+
+1. 在 `poll()` 返回 `Step.read` 时填充 `writable()` 并调用 `produce(n)`。收到 `Step.head` 后，可借用 `method()`、`target()`、`bytes()` 和 `headers()`，或通过 `header(i)` 取跨度、`find(name)` 忽略大小写查值。连续首部直接借用环窗口，分片首部在预分配区拼接。
+2. 消费完首部或每个 `Step.data` 的 `data()` 切片后调用 `advance()`。借用只在当前步骤有效。定长和分块正文逐窗交付，保留下一条请求的字节。仅在 `Step.done` 且 `keep()` 成立时才能复用连接。
+3. `response.Plan.head` 将状态行、定界信息、附加首部和连接策略写入调用方缓冲区，`write` 省略附加首部。支持 200、400、404、413、431、500。定长响应按声明长度发送正文，流式响应使用 `prefix`、数据、CRLF 与 `finish`。SSE 使用 `event.Event.chunk`，`last` 对应事件 ID，`retry` 为零时省略该行。
+4. 错误请求保持终止状态，由 `response.refuse` 输出 400、413 或 431 并关闭连接。服务端要求 HTTP/1.1 和唯一有效的 Host，拒绝重复定界字段及 Content-Length 与 Transfer-Encoding 并存。
+
 ### `object/`（N5 AWS S3 / R2 SigV4 签名与 Create-Only CAS 状态机）
 
 以纯内存确定性计算交付兼容 AWS S3 与 Cloudflare R2 的 AWS SigV4 逐字符规范化与四级 HMAC-SHA256 签名引擎、`GET` / `HEAD` 与强制绑定 `If-None-Match: *` 的 Create-Only `PUT` Sans-I/O 请求编码及响应分类状态机（全程消费 `perish/enigma`、`perish/wenzi` 与 `wangluo.wire`，零宿主时钟读取，物理禁止 `UNSIGNED-PAYLOAD` 旁路）。
@@ -129,3 +139,9 @@
 | `edge.session` | 开箱即用的三端在线安全传输会话 `Session`（串联 `edge.{file,meter,packet,socket}` 与 `client.{resolve,pool}`，完成 DNS 解析、非阻塞 TCP、OS 熵源与墙钟注入及零豁免 TLS 1.3 握手，退出或异常时发送 `close_notify`、擦除密钥并关闭 OS 套接字） |
 | `edge.client` | 基于 `edge.session.Session` 的三端在线 HTTPS REST / JSON（`Agent`）与 HTTPS SSE 流式事件（`Stream`）高层客户端门面 |
 | `edge.store` | 基于 `edge.session.Session` 的三端在线 S3 / R2 SigV4 对象存取（`Store`）高层客户端门面 |
+| `edge.listener` | `Listener.open` 绑定地址并监听，`local()` 返回实际端口，`incoming(due)` 完成接入且最多持有 64 个槽位 |
+| `edge.server` | `Link.next` 在需要输入时等待 `net.recv`，拒绝非法请求时先发错误响应。用 `head`、`send`、`chunk`、`push`、`end` 等待相应字节全部发出 |
+
+使用宿主适配器时，每个 `Link` 配一个 `Reader`。在 `Step.done` 时按 `Link.keep(input)` 决定响应保活策略，发毕调用 `Link.finish` 代替直接推进该步。每个 `push` 独立发出一帧 SSE。`pool.Budget` 的读、写、保活空闲预算均为正数，单位为纳秒。空闲后首批请求字节启动整次读取预算，后续碎片不会延长该预算。
+
+由监听器所有者保留连接，将可变借用交给处理任务。停止接入时调用 `Listener.drain`，对在途连接调用 `Link.drain` 让当前响应完成后关闭。正常结束、拒绝、超时或任务取消后，均须由所有者调用原监听器的 `release(link)`，以关闭套接字并归还槽位。此接口提供 HTTP/1.1 TCP 接入，不承担服务端 TLS 终止。

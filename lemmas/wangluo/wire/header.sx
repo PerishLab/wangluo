@@ -5,7 +5,7 @@ import wangluo.wire.{code, guard, token}
 pub const bytes: usize = 16384
 pub const lines: usize = 64
 const zero: u8 = 0
-const stride: usize = 8
+pub const stride: usize = 8
 
 pub struct Step {
     pub consumed: usize
@@ -98,7 +98,7 @@ pub fn field(line: &[u8], count: usize) -> Option<code.Span> {
     Option.some(parsed.span)
 }
 
-fn save(spans: &var [u8], index: usize, span: code.Span) {
+pub fn save(spans: &var [u8], index: usize, span: code.Span) {
     let at = index * stride
     alert.store(span.start.as<u16>(), spans, at)
     at += 2
@@ -117,9 +117,16 @@ fn observe(track: &var guard.Track, name: &[u8], value: &[u8]) {
     track.observe(name, value)
 }
 
-Parser : Self {
-    fn load(self: &Self, index: usize) -> code.Span {
-        const spans = &self.spans[..lines * stride]
+pub view Index {
+    pub spans: &[u8]
+    pub count: usize
+}
+
+Index : Copy {}
+
+Index : Self {
+    pub fn load(self: Self, index: usize) -> code.Span {
+        const spans = self.spans
         let at = index * stride
         const start = alert.load(spans, at).into<usize>()
         at += 2
@@ -130,12 +137,27 @@ Parser : Self {
         const stop = alert.load(spans, at).into<usize>()
         code.Span { start, end, value, stop }
     }
-    fn match(self: &Self, want: &[u8]) -> Option<code.Span> {
-        for index in 0..self.meta.count {
-            const span = self.load(index)
-            early text.equal(&self.buffer[span.start..span.end], want) => Option.some(span)
+    pub fn span(self: Self, index: usize) -> Option<code.Span> {
+        early index >= self.count || index >= self.spans.len() / stride => Option.none
+        Option.some(self.load(index))
+    }
+    pub fn locate(self: Self, data: &[u8], want: &[u8]) -> Option<code.Span> {
+        for index in 0..self.count {
+            const span = self.span(index)?
+            early span.start > span.end || span.end > data.len() => Option.none
+            early span.value > span.stop || span.stop > data.len() => Option.none
+            early text.equal(&data[span.start..span.end], want) => Option.some(span)
         }
         Option.none
+    }
+}
+
+Parser : Self {
+    fn table(self: &Self) -> Index {
+        Index { spans: &self.spans, count: self.meta.count }
+    }
+    fn match(self: &Self, want: &[u8]) -> Option<code.Span> {
+        self.table().locate(&self.buffer, want)
     }
     pub fn create() -> Parser {
         Parser {
@@ -232,7 +254,7 @@ Parser : Self {
     }
     pub fn name(self: &Self, index: usize, output: &var [u8]) -> Option<usize> {
         early index >= self.meta.count => Option.none
-        const span = self.load(index)
+        const span = self.table().load(index)
         const width = span.end - span.start
         early output.len() < width => Option.none
         alert.copy(&self.buffer[span.start..span.end], &var output[..width])
@@ -240,7 +262,7 @@ Parser : Self {
     }
     pub fn value(self: &Self, index: usize, output: &var [u8]) -> Option<usize> {
         early index >= self.meta.count => Option.none
-        const span = self.load(index)
+        const span = self.table().load(index)
         const width = span.stop - span.value
         early output.len() < width => Option.none
         alert.copy(&self.buffer[span.value..span.stop], &var output[..width])

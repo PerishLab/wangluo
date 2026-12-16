@@ -1,0 +1,71 @@
+import wangluo.wire.{code, token}
+
+const prefix: usize = 18
+
+pub view Event {
+    pub kind: &[u8]
+    pub last: &[u8]
+    pub retry: u64
+    pub data: &[u8]
+}
+
+Event : Copy {}
+
+fn line(value: &[u8], output: &var [u8], name: Text, optional: bool) -> Option<usize> {
+    early optional && value.len() == 0 => Option.some(0)
+    early optional && !token.clean(value) => Option.none
+    const width: usize = 8
+    early value.len() + width > output.len() => Option.none
+    const at = name.write(output, 0)
+    output[at..at + value.len()].copy(value)
+    Option.some("\n".write(output, at + value.len()))
+}
+
+fn delay(retry: u64, output: &var [u8]) -> Option<usize> {
+    const space: usize = 28
+    early retry == 0 => Option.some(0)
+    early output.len() < space => Option.none
+    const at = "retry: ".write(output, 0)
+    const width = token.number(retry, &var output[at..])?
+    Option.some("\n".write(output, at + width))
+}
+
+fn data(bytes: &[u8], output: &var [u8]) -> Option<usize> {
+    let start: usize = 0
+    let at: usize = 0
+    loop {
+        const end = start + token.find(&bytes[start..], [code.Mark.feed.raw(), code.Mark.line.raw()])
+        const width = line(&bytes[start..end], &var output[at..], "data: ", false)?
+        at += width
+        early end == bytes.len() => break
+        start = end + 1
+        early bytes[end] != code.Mark.feed.raw() || start == bytes.len() => continue
+        start += token.one(bytes[start] == code.Mark.line.raw())
+    }
+    early at >= output.len() => Option.none
+    Option.some("\n".write(output, at))
+}
+
+Event : Self {
+    pub fn write(self: Self, output: &var [u8]) -> Option<usize> {
+        const kind = line(self.kind, output, "event: ", true)?
+        const last = line(self.last, &var output[kind..], "id: ", true)?
+        const retry = delay(self.retry, &var output[kind + last..])?
+        const at = kind + last + retry
+        const body = data(self.data, &var output[at..])?
+        Option.some(at + body)
+    }
+    pub fn chunk(self: Self, output: &var [u8]) -> Option<code.Range> {
+        early output.len() < prefix + 2 => Option.none
+        const room = output.len() - 2
+        const length = self.write(&var output[prefix..room])?
+        let digits: [u8; 16] = [0; 16]
+        const width = token.size(length, &var digits)?
+        const start = prefix - width - 2
+        output[start..prefix - 2].copy(&digits[..width])
+        output[prefix - 2] = code.Mark.feed.raw()
+        output[prefix - 1] = code.Mark.line.raw()
+        const end = "\r\n".write(output, prefix + length)
+        Option.some(code.Range { start, end })
+    }
+}

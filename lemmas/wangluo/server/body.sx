@@ -1,0 +1,102 @@
+import wangluo.server.policy
+import wangluo.wire.{chunk, code, ring, scan, token}
+
+const zero: u8 = 0
+
+enum Phase: u8 {
+    fixed = 0
+    size = 1
+    data = 2
+    end = 3
+    trailer = 4
+}
+
+Phase : Copy {}
+
+pub struct Decoder {
+    line: List<u8>
+    used: usize
+    left: u64
+    budget: u64
+    phase: u8
+    count: usize
+}
+
+Decoder : Self {
+    pub fn create() -> Decoder {
+        Decoder { line: List.filled(chunk.bytes, zero), used: 0, left: 0, budget: 0, phase: Phase.fixed.raw(), count: 0 }
+    }
+    pub fn start(self: &var Self, frame: policy.Frame, budget: u64) {
+        self.left = frame.length
+        self.budget = budget
+        self.phase = token.pick(frame.mode == code.Body.chunk.raw(), Phase.size.raw(), Phase.fixed.raw())
+        self.used = 0
+        self.count = 0
+    }
+    pub fn width(self: &Self, size: usize) -> usize {
+        token.clip(size, size, self.left)
+    }
+    pub fn consume(self: &var Self, count: usize) {
+        self.left -= count.into<u64>()
+        early self.left > 0 || self.phase == Phase.fixed.raw()
+        self.phase = Phase.end.raw()
+    }
+    fn begin(self: &var Self, size: u64) -> u16 {
+        early size > self.budget => policy.Step.large.raw()
+        self.budget -= size
+        self.left = size
+        self.phase = token.pick(size == 0, Phase.trailer.raw(), Phase.data.raw())
+        policy.Step.read.raw()
+    }
+    fn finish(self: &var Self, size: usize) -> u16 {
+        early size != 2 => policy.Step.invalid.raw()
+        self.phase = Phase.size.raw()
+        policy.Step.read.raw()
+    }
+    fn trailer(self: &var Self, size: usize) -> u16 {
+        early size == 2 => policy.Step.done.raw()
+        early self.count >= chunk.limit => policy.Step.fields.raw()
+        const bytes = &self.line[..size]
+        switch (scan.Source { bytes }).field(0, self.count) {
+            Option.some(line) => {
+                early token.framed(line.name(bytes)) != 0 => policy.Step.invalid.raw()
+                self.count += 1
+                policy.Step.read.raw()
+            }
+            Option.none => policy.Step.invalid.raw()
+        }
+    }
+    fn complete(self: &var Self) -> u16 {
+        const size = self.used
+        self.used = 0
+        early size < 2 || self.line[size - 2] != code.Mark.feed.raw() => policy.Step.invalid.raw()
+        early self.phase == Phase.end.raw() => self.finish(size)
+        early self.phase == Phase.trailer.raw() => self.trailer(size)
+        const source = scan.Source { bytes: &self.line[..size] }
+        switch source.block() {
+            Option.some(block) => self.begin(block.length)
+            Option.none => policy.Step.invalid.raw()
+        }
+    }
+    fn push(self: &var Self, byte: u8) -> u16 {
+        early self.used >= chunk.bytes => policy.Step.invalid.raw()
+        early self.used > 0 && self.line[self.used - 1] == code.Mark.feed.raw() && byte != code.Mark.line.raw() => policy.Step.invalid.raw()
+        early self.phase == Phase.end.raw() && self.used == 0 && byte != code.Mark.feed.raw() => policy.Step.invalid.raw()
+        self.line[self.used] = byte
+        self.used += 1
+        early byte == code.Mark.line.raw() => self.complete()
+        early self.used == chunk.bytes => policy.Step.invalid.raw()
+        policy.Step.read.raw()
+    }
+    pub fn poll(self: &var Self, input: &var ring.Ring) -> u16 {
+        loop {
+            early self.phase == Phase.fixed.raw() && self.left == 0 => break policy.Step.done.raw()
+            early input.count() == 0 => break policy.Step.read.raw()
+            early self.left > 0 => break policy.Step.data.raw()
+            const byte = input.readable()[0]
+            early !input.consume(1) => break policy.Step.invalid.raw()
+            const step = self.push(byte)
+            early step != policy.Step.read.raw() => break step
+        }
+    }
+}

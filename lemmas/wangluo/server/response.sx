@@ -1,0 +1,111 @@
+import wangluo.name.text
+import wangluo.server.policy
+import wangluo.wire.{code, token}
+
+pub enum Mode: u8 {
+    fixed = 0
+    chunk = 1
+    event = 2
+}
+
+Mode : Copy {}
+
+pub const good: u16 = 200
+const missing: u16 = 404
+const error: u16 = 500
+const reserve: usize = 48
+
+pub struct Plan {
+    pub status: u16
+    pub mode: u8
+    pub length: u64
+    pub keep: bool
+}
+
+Plan : Copy {}
+
+fn status(value: u16, output: &var [u8]) -> usize {
+    early value == good => "HTTP/1.1 200 OK\r\n".write(output, 0)
+    early value == missing => "HTTP/1.1 404 Not Found\r\n".write(output, 0)
+    early value == error => "HTTP/1.1 500 Internal Server Error\r\n".write(output, 0)
+    early value == policy.Step.invalid.raw() => "HTTP/1.1 400 Bad Request\r\n".write(output, 0)
+    early value == policy.Step.large.raw() => "HTTP/1.1 413 Content Too Large\r\n".write(output, 0)
+    early value == policy.Step.fields.raw() => "HTTP/1.1 431 Request Header Fields Too Large\r\n".write(output, 0)
+    0
+}
+
+fn field(table: code.Table, span: code.Span, output: &var [u8]) -> Option<usize> {
+    const link: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110]
+    early span.start >= span.end || span.end > table.data.len() => Option.none
+    early span.value > span.stop || span.stop > table.data.len() => Option.none
+    const name = &table.data[span.start..span.end]
+    const value = &table.data[span.value..span.stop]
+    early !token.word(name) || !token.clean(value) => Option.none
+    early token.framed(name) != 0 || text.equal(name, &link) => Option.none
+    early output.len() < name.len() + value.len() + 4 => Option.none
+    output[..name.len()].copy(name)
+    const at = ": ".write(output, name.len())
+    output[at..at + value.len()].copy(value)
+    Option.some("\r\n".write(output, at + value.len()))
+}
+
+fn link(keep: bool, output: &var [u8], at: usize) -> usize {
+    early keep => "Connection: keep-alive\r\n\r\n".write(output, at)
+    "Connection: close\r\n\r\n".write(output, at)
+}
+
+fn frame(plan: Plan, output: &var [u8]) -> Option<usize> {
+    const floor: usize = 21
+    const chunk: usize = 28
+    const event: usize = 61
+    early output.len() < floor => Option.none
+    early plan.mode == Mode.chunk.raw() && output.len() < chunk => Option.none
+    early plan.mode == Mode.event.raw() && output.len() < event => Option.none
+    early plan.mode == Mode.chunk.raw() => Option.some("Transfer-Encoding: chunked\r\n".write(output, 0))
+    early plan.mode == Mode.event.raw() => Option.some("Content-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n".write(output, 0))
+    early plan.mode != Mode.fixed.raw() => Option.none
+    const at = "Content-Length: ".write(output, 0)
+    const room = output.len() - 2
+    const count = token.number(plan.length, &var output[at..room])?
+    Option.some("\r\n".write(output, at + count))
+}
+
+Plan : Self {
+    pub fn head(self: Self, extra: code.Table, output: &var [u8]) -> Option<usize> {
+        early output.len() < reserve => Option.none
+        let at = status(self.status, output)
+        early at == 0 => Option.none
+        const width = frame(self, &var output[at..])?
+        at += width
+        for index in 0..extra.spans.len() {
+            const added = field(extra, extra.spans[index], &var output[at..])?
+            at += added
+        }
+        const space: usize = pick(self.keep, 26, 21)
+        early output.len() - at < space => Option.none
+        Option.some(link(self.keep, output, at))
+    }
+    pub fn write(self: Self, output: &var [u8]) -> Option<usize> {
+        const span = code.Span { start: 0, end: 0, value: 0, stop: 0 }
+        const empty = [span; 1]
+        const bytes: [u8; 1] = [0]
+        self.head(code.Table { data: &bytes, spans: &empty[..0] }, output)
+    }
+}
+
+pub fn refuse(step: u16, output: &var [u8]) -> Option<usize> {
+    early step != policy.Step.invalid.raw() && step != policy.Step.fields.raw() && step != policy.Step.large.raw() => Option.none
+    const plan = Plan { status: step, mode: Mode.fixed.raw(), length: 0, keep: false }
+    plan.write(output)
+}
+
+pub fn prefix(length: usize, output: &var [u8]) -> Option<usize> {
+    early length == 0 || output.len() < 2 => Option.none
+    const width = token.size(length, &var output[..output.len() - 2])?
+    Option.some("\r\n".write(output, width))
+}
+
+pub fn finish(output: &var [u8]) -> Option<usize> {
+    early output.len() < 5 => Option.none
+    Option.some("0\r\n\r\n".write(output, 0))
+}

@@ -1,0 +1,118 @@
+import wenzi.order
+
+const width: usize = 8
+const capacity: usize = 64
+const zero: u8 = 0
+const ceiling: u64 = 18446744073709551615
+
+pub struct Budget {
+    pub read: u64
+    pub write: u64
+    pub idle: u64
+}
+
+Budget : Copy {}
+
+pub struct Slot {
+    budget: Budget
+    index: usize
+    stamp: u64
+    due: u64
+    idle: bool
+    drain: bool
+}
+
+Slot : Copy {}
+
+pub struct Bank {
+    active: List<u8>
+    budget: Budget
+    count: usize
+    limit: usize
+    rank: u64
+    drain: bool
+}
+
+fn deadline(now: u64, delay: u64) -> u64 {
+    early delay > ceiling - now => ceiling
+    now + delay
+}
+
+Slot : Self {
+    pub fn idle(self: &Self) -> bool {
+        self.idle
+    }
+    pub fn due(self: &Self) -> u64 {
+        self.due
+    }
+    pub fn expired(self: &Self, now: u64) -> bool {
+        now >= self.due
+    }
+    pub fn keep(self: &Self) -> bool {
+        !self.drain
+    }
+    pub fn drain(self: &var Self) {
+        self.drain = true
+    }
+    pub fn read(self: &var Self, now: u64) {
+        early !self.idle
+        self.idle = false
+        self.due = deadline(now, self.budget.read)
+    }
+    pub fn write(self: &var Self, now: u64) -> u64 {
+        self.due = deadline(now, self.budget.write)
+        self.due
+    }
+    pub fn wait(self: &var Self, now: u64) -> bool {
+        early self.drain => false
+        self.idle = true
+        self.due = deadline(now, self.budget.idle)
+        true
+    }
+}
+
+Bank : Self {
+    pub fn create(limit: usize, budget: Budget) -> Option<Bank> {
+        early limit == 0 || limit > capacity => Option.none
+        early budget.read == 0 || budget.write == 0 || budget.idle == 0 => Option.none
+        Option.some(Bank { active: List.filled(limit * width, zero), budget, count: 0, rank: 0, limit, drain: false })
+    }
+    pub fn ready(self: &Self) -> bool {
+        !self.drain && self.count < self.limit && self.rank < ceiling
+    }
+    pub fn count(self: &Self) -> usize {
+        self.count
+    }
+    pub fn drain(self: &var Self) {
+        self.drain = true
+    }
+    fn value(self: &Self, index: usize) -> u64 {
+        const cursor = order.Cursor { bytes: &self.active, at: index * width }
+        switch order.little(cursor, width) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+    }
+    fn mark(self: &var Self, index: usize, value: u64) -> bool {
+        let target = order.Slot { bytes: &var self.active, at: index * width }
+        order.store(&var target, width, value)
+    }
+    pub fn acquire(self: &var Self, now: u64) -> Option<Slot> {
+        early !self.ready() => Option.none
+        for index in 0..self.limit {
+            early self.value(index) != 0 => continue
+            self.rank += 1
+            early !self.mark(index, self.rank) => Option.none
+            self.count += 1
+            const due = deadline(now, self.budget.read)
+            early true => Option.some(Slot { budget: self.budget, index, stamp: self.rank, due, idle: false, drain: false })
+        }
+        Option.none
+    }
+    pub fn release(self: &var Self, slot: Slot) -> bool {
+        early slot.index >= self.limit || self.value(slot.index) != slot.stamp => false
+        early !self.mark(slot.index, 0) => false
+        self.count -= 1
+        true
+    }
+}
