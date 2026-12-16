@@ -1,5 +1,5 @@
 import wangluo.name.text
-import wangluo.object.{encode, mark, scope, signer}
+import wangluo.object.{encode, mark, scope, signer, stream}
 import wangluo.secure.alert
 import wangluo.wire.{code, request, token}
 
@@ -25,6 +25,12 @@ pub view Route {
 }
 
 Route : Copy {}
+
+view Ticket {
+    grant: mark.Credential
+    proof: &signer.Proof
+    length: u64
+}
 
 pub struct Stream {
     pub sender: request.Sender
@@ -130,7 +136,7 @@ fn check(order: Order) -> u8 {
     mark.Fault.none.raw()
 }
 
-fn extra(order: Order, spans: &var [code.Span]) -> Option<scope.Bank> {
+fn extra(order: Order, length: u64, spans: &var [code.Span]) -> Option<scope.Bank> {
     const absent: [u8; 13] = [73, 102, 45, 78, 111, 110, 101, 45, 77, 97, 116, 99, 104]
     const star: [u8; 1] = [mark.Byte.star.raw()]
     const size: [u8; 14] = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]
@@ -139,7 +145,7 @@ fn extra(order: Order, spans: &var [code.Span]) -> Option<scope.Bank> {
     early order.action != mark.Action.create.raw() => Option.some(bank)
     early !bank.add(&absent, &star, spans) => Option.none
     let digits: [u8; 20] = [0; 20]
-    const width = token.number(order.body.len().into<u64>(), &var digits)?
+    const width = token.number(length, &var digits)?
     early !bank.add(&size, &digits[..width], spans) => Option.none
     Option.some(bank)
 }
@@ -174,6 +180,9 @@ fn blank() -> request.Sender {
 
 Order : Self {
     pub fn sign(self: Self, grant: mark.Credential) -> signer.Proof {
+        self.prove(grant, self.body.len().into<u64>(), false)
+    }
+    fn prove(self: Self, grant: mark.Credential, length: u64, streaming: bool) -> signer.Proof {
         const error = check(self)
         early error != mark.Fault.none.raw() => signer.reject(error)
         let verb: [u8; 4] = [0; 4]
@@ -196,7 +205,7 @@ Order : Self {
         }
         early size == 0 => signer.reject(mark.Fault.scope.raw())
         let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
-        const bank = switch extra(self, &var spans) {
+        const bank = switch extra(self, length, &var spans) {
             Option.some(built) => built
             Option.none => scope.Bank.empty()
         }
@@ -212,11 +221,33 @@ Order : Self {
             headers,
             body: self.body,
         }
+        early streaming => signer.seed(claim, input)
         signer.sign(claim, input)
     }
     pub fn head(self: Self, grant: mark.Credential, output: &var [u8]) -> mark.Outcome {
-        const error = check(self)
-        early error != mark.Fault.none.raw() => mark.Outcome.fail(error)
+        let proof = self.sign(grant)
+        early !proof.valid() => mark.Outcome.fail(proof.fault())
+        const outcome = self.render(Ticket { grant, proof: &proof, length: self.body.len().into<u64>() }, output)
+        proof.wipe()
+        outcome
+    }
+    pub fn upload(self: Self, grant: mark.Credential, length: u64, output: &var [u8]) -> Option<stream.Upload> {
+        early self.action != mark.Action.create.raw() || self.body.len() != 0 => Option.none
+        const total = stream.encoded(length)?
+        let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
+        const bank = stream.headers(self.headers, length, &var spans)?
+        const headers = code.Table { data: &bank.store[..bank.used], spans: &spans[..bank.count] }
+        const plan = Order { headers, ..self }
+        let proof = plan.prove(grant, total, true)
+        early !proof.valid() => Option.none
+        const built = plan.render(Ticket { grant, proof: &proof, length: total }, output)
+        const state = stream.Chain.start(&proof)
+        proof.wipe()
+        early !built.valid => Option.none
+        const chain = state?
+        Option.some(stream.Upload { chain, used: built.written })
+    }
+    fn render(self: Self, ticket: Ticket, output: &var [u8]) -> mark.Outcome {
         const route = Route { target: self.target }
         let peer = List.filled(narrow, zero)
         const width = switch route.host(&var peer[..narrow]) {
@@ -224,10 +255,8 @@ Order : Self {
             Option.none => 0
         }
         early width == 0 => mark.Outcome.fail(mark.Fault.scope.raw())
-        let proof = self.sign(grant)
-        early !proof.valid() => mark.Outcome.fail(proof.fault())
         let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
-        const bank = switch attach(grant, self, &proof, &var spans) {
+        const bank = switch attach(ticket.grant, self, ticket.proof, &var spans) {
             Option.some(built) => built
             Option.none => scope.Bank.empty()
         }
@@ -240,13 +269,12 @@ Order : Self {
         const mode = token.pick(self.action == mark.Action.create.raw(), code.Body.fixed.raw(), code.Body.none.raw())
         const plan = request.Plan {
             method: &verb[..count],
-            target: proof.target(),
+            target: ticket.proof.target(),
             host: &peer[..width],
             headers: code.Table { data: &bank.store[..bank.used], spans: &spans[..bank.count] },
             mode,
         }
-        const built = request.head(plan, self.body.len().into<u64>(), output)
-        proof.wipe()
+        const built = request.head(plan, ticket.length, output)
         early !built.valid => mark.Outcome.fail(token.pick(built.fault == code.Fault.short.raw(), mark.Fault.short.raw(), mark.Fault.wire.raw()))
         mark.Outcome { written: built.written, fault: mark.Fault.none.raw(), valid: true }
     }

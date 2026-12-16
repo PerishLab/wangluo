@@ -1,0 +1,83 @@
+import wangluo.wire.code
+
+const zero: u8 = 0
+
+pub struct Cursor {
+    read: usize
+    write: usize
+    capacity: usize
+}
+
+Cursor : Copy {}
+
+fn window(at: usize, count: usize, capacity: usize) -> code.Range {
+    const start = at & (capacity - 1)
+    early count > capacity - start => code.Range { start, end: capacity }
+    code.Range { start, end: start + count }
+}
+
+Cursor : Self {
+    pub fn create(size: usize) -> Cursor {
+        let capacity: usize = 1
+        loop {
+            early capacity >= size => break
+            early capacity > size / 2 => break
+            capacity = capacity * 2
+        }
+        Cursor { read: 0, write: 0, capacity }
+    }
+    pub fn size(self: Self) -> usize {
+        self.capacity
+    }
+    pub fn count(self: Self) -> usize {
+        self.write - self.read
+    }
+    pub fn head(self: Self) -> code.Range {
+        window(self.read, self.count(), self.capacity)
+    }
+    pub fn tail(self: Self) -> code.Range {
+        window(self.write, self.capacity - self.count(), self.capacity)
+    }
+    pub fn clear(self: &var Self) {
+        self.read = self.write
+    }
+    pub fn consume(self: &var Self, length: usize) -> bool {
+        early length > self.write - self.read => false
+        self.read += length
+        true
+    }
+    pub fn produce(self: &var Self, length: usize) -> bool {
+        early length > self.capacity - (self.write - self.read) => false
+        self.write += length
+        true
+    }
+}
+
+pub struct Ring {
+    cursor: Cursor
+    data: List<u8>
+}
+
+Ring : Self {
+    pub fn create(size: usize) -> Ring {
+        const cursor = Cursor.create(size)
+        Ring { cursor, data: List.filled(cursor.size(), zero) }
+    }
+    pub fn readable(self: &Self) -> &[u8] {
+        const span = self.cursor.head()
+        &self.data[span.start..span.end]
+    }
+    pub fn writable(self: &var Self) -> &var [u8] {
+        const span = self.cursor.tail()
+        &var self.data[span.start..span.end]
+    }
+    pub fn count(self: &Self) -> usize {
+        self.cursor.count()
+    }
+    pub fn consume(self: &var Self, length: usize) -> bool {
+        self.cursor.consume(length)
+    }
+    pub fn produce(self: &var Self, length: usize) -> bool {
+        self.cursor.produce(length)
+    }
+}

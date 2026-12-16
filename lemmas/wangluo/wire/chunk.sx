@@ -1,4 +1,3 @@
-import wangluo.secure.alert
 import wangluo.wire.{code, token}
 
 pub const bytes: usize = 4096
@@ -65,8 +64,8 @@ fn measure(line: &[u8]) -> Option<u64> {
     Option.some(total)
 }
 
-fn parse(full: &[u8]) -> Option<u64> {
-    early !token.ended(full) => Option.none
+pub fn parse(full: &[u8]) -> Option<u64> {
+    early full.len() > bytes || !token.ended(full) || full[full.len() - 1] != code.Mark.line.raw() => Option.none
     measure(&full[..full.len() - 2])
 }
 
@@ -159,7 +158,7 @@ Decoder : Self {
     }
     fn copy(self: &var Self, input: &[u8], output: &var [u8]) -> usize {
         const take = token.clip(input.len(), output.len(), self.left)
-        alert.copy(&input[..take], &var output[..take])
+        output[..take].copy(&input[..take])
         self.left -= take.into<u64>()
         self.cursor.phase = token.pick(self.left == 0, Phase.feed.raw(), Phase.data.raw())
         take
@@ -167,6 +166,13 @@ Decoder : Self {
     fn move(self: &var Self, input: &[u8], output: &var [u8]) -> usize {
         early self.cursor.phase != Phase.data.raw() => 0
         self.copy(input, output)
+    }
+    fn gather(self: &var Self, input: &[u8]) -> usize {
+        const phase = self.cursor.phase
+        early phase != Phase.size.raw() && phase != Phase.trailer.raw() => 0
+        const size = token.gather(input, &var self.line[self.cursor.used..bytes])
+        self.cursor.used += size
+        size
     }
     pub fn feed(self: &var Self, input: &[u8], output: &var [u8]) -> Step {
         let consumed: usize = 0
@@ -180,6 +186,8 @@ Decoder : Self {
             consumed += moved
             written += moved
             early phase == Phase.data.raw() => continue
+            consumed += self.gather(&input[consumed..])
+            early consumed == input.len() => break
             const byte = input[consumed]
             consumed += 1
             self.step(byte)

@@ -1,4 +1,3 @@
-import enigma.tag
 import wangluo.name.text
 import wangluo.object.{canonical, encode, mark, scope, stamp}
 import wangluo.secure.alert
@@ -114,6 +113,80 @@ Claim : Self {
         early !bank.copy(input.headers, spans) => Option.none
         Option.some(bank)
     }
+    fn build(self: Self, input: Input, hashed: &[u8]) -> Proof {
+        const claim = self
+        let resource = List.filled(narrow, zero)
+        const path = switch encode.path(input.path, &var resource[..narrow]) {
+            Option.some(found) => found
+            Option.none => narrow + 1
+        }
+        early path > narrow => reject(mark.Fault.limit.raw())
+        let query = List.filled(narrow, zero)
+        const items = canonical.Set { table: input.query }.query(&var query[..narrow])
+        early !items.valid => reject(items.fault)
+        let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
+        const bank = switch claim.collect(input, hashed, &var spans) {
+            Option.some(built) => built
+            Option.none => scope.Bank.empty()
+        }
+        early bank.count == 0 => reject(mark.Fault.limit.raw())
+        let lines = List.filled(scope.limit, zero)
+        let names = List.filled(narrow, zero)
+        const table = code.Table { data: &bank.store[..bank.used], spans: &spans[..bank.count] }
+        const head = canonical.Set { table }.headers(&var lines[..scope.limit], &var names[..narrow])
+        early !head.valid => reject(head.fault)
+        let out = List.filled(scope.limit, zero)
+        const parts = canonical.Parts {
+            method: input.method,
+            resource: &resource[..path],
+            query: &query[..items.written],
+            headers: &lines[..head.canonical],
+            signed: &names[..head.signed],
+            digest: hashed,
+        }
+        const base = canonical.build(parts, &var out[..scope.limit])
+        early !base.valid => reject(base.fault)
+        let zone: [u8; 256] = [0; 256]
+        let area = scope.Pack { at: 0 }
+        const field = scope.Zone { date: &claim.time[..day], region: claim.grant.region, role: claim.role }
+        early !area.area(field, &var zone) => reject(mark.Fault.limit.raw())
+        let summary: [u8; 64] = [0; 64]
+        const check = switch scope.digest(&out[..base.written], &var summary) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early check != digest => reject(mark.Fault.short.raw())
+        let pack = scope.Pack { at: base.written }
+        const note = scope.Note { time: claim.time, zone: &zone[..area.at], hashed: &summary }
+        early !pack.message(note, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+        const stop = pack.at
+        const key = scope.derive(claim.grant.secret, field)
+        const sum = scope.sign(&key, &out[base.written..stop])
+        let seal: [u8; 64] = [0; 64]
+        const count = switch hex.encode(&sum, &var seal) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early count != digest => reject(mark.Fault.short.raw())
+        early !pack.emit(&names[..head.signed], &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+        const middle = pack.at
+        early !pack.emit(hashed, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+        const bound = pack.at
+        let badge: [u8; 384] = [0; 384]
+        let maker = scope.Pack { at: 0 }
+        early !maker.label(claim.grant.access, &zone[..area.at], &var badge) => reject(mark.Fault.limit.raw())
+        const permit = scope.Permit { grant: &badge[..maker.at], signed: &names[..head.signed], seal: &seal }
+        early !pack.permit(permit, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+        const finish = pack.at
+        early !pack.combine(&resource[..path], &query[..items.written], &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
+        Proof {
+            data: out,
+            layout: Layout { base: base.written, message: stop, signed: middle, digest: bound, permit: finish, total: pack.at },
+            key,
+            fault: mark.Fault.none.raw(),
+            valid: true,
+        }
+    }
 }
 
 pub fn sign(claim: Claim, input: Input) -> Proof {
@@ -125,77 +198,14 @@ pub fn sign(claim: Claim, input: Input) -> Proof {
         Option.none => 0
     }
     early width != digest => reject(mark.Fault.short.raw())
-    let resource = List.filled(narrow, zero)
-    const path = switch encode.path(input.path, &var resource[..narrow]) {
-        Option.some(found) => found
-        Option.none => narrow + 1
-    }
-    early path > narrow => reject(mark.Fault.limit.raw())
-    let query = List.filled(narrow, zero)
-    const items = canonical.Set { table: input.query }.query(&var query[..narrow])
-    early !items.valid => reject(items.fault)
-    let spans: [code.Span; 64] = [code.Span { start: 0, end: 0, value: 0, stop: 0 }; 64]
-    const bank = switch claim.collect(input, &hashed, &var spans) {
-        Option.some(built) => built
-        Option.none => scope.Bank.empty()
-    }
-    early bank.count == 0 => reject(mark.Fault.limit.raw())
-    let lines = List.filled(scope.limit, zero)
-    let names = List.filled(narrow, zero)
-    const table = code.Table { data: &bank.store[..bank.used], spans: &spans[..bank.count] }
-    const head = canonical.Set { table }.headers(&var lines[..scope.limit], &var names[..narrow])
-    early !head.valid => reject(head.fault)
-    let out = List.filled(scope.limit, zero)
-    const parts = canonical.Parts {
-        method: input.method,
-        resource: &resource[..path],
-        query: &query[..items.written],
-        headers: &lines[..head.canonical],
-        signed: &names[..head.signed],
-        digest: &hashed,
-    }
-    const base = canonical.build(parts, &var out[..scope.limit])
-    early !base.valid => reject(base.fault)
-    let zone: [u8; 256] = [0; 256]
-    let area = scope.Pack { at: 0 }
-    const field = scope.Zone { date: &claim.time[..day], region: claim.grant.region, role: claim.role }
-    early !area.area(field, &var zone) => reject(mark.Fault.limit.raw())
-    let summary: [u8; 64] = [0; 64]
-    const check = switch scope.digest(&out[..base.written], &var summary) {
-        Option.some(found) => found
-        Option.none => 0
-    }
-    early check != digest => reject(mark.Fault.short.raw())
-    let pack = scope.Pack { at: base.written }
-    const note = scope.Note { time: claim.time, zone: &zone[..area.at], hashed: &summary }
-    early !pack.message(note, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
-    const stop = pack.at
-    const key = scope.derive(claim.grant.secret, field)
-    const sum = tag.short(&key, &out[base.written..stop])
-    let seal: [u8; 64] = [0; 64]
-    const count = switch hex.encode(&sum, &var seal) {
-        Option.some(found) => found
-        Option.none => 0
-    }
-    early count != digest => reject(mark.Fault.short.raw())
-    early !pack.emit(&names[..head.signed], &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
-    const middle = pack.at
-    early !pack.emit(&hashed, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
-    const bound = pack.at
-    let badge: [u8; 384] = [0; 384]
-    let maker = scope.Pack { at: 0 }
-    early !maker.label(claim.grant.access, &zone[..area.at], &var badge) => reject(mark.Fault.limit.raw())
-    const permit = scope.Permit { grant: &badge[..maker.at], signed: &names[..head.signed], seal: &seal }
-    early !pack.permit(permit, &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
-    const finish = pack.at
-    early !pack.combine(&resource[..path], &query[..items.written], &var out[..scope.limit]) => reject(mark.Fault.limit.raw())
-    Proof {
-        data: out,
-        layout: Layout { base: base.written, message: stop, signed: middle, digest: bound, permit: finish, total: pack.at },
-        key,
-        fault: mark.Fault.none.raw(),
-        valid: true,
-    }
+    claim.build(input, &hashed)
+}
+
+pub fn seed(claim: Claim, input: Input) -> Proof {
+    const error = claim.verify(input)
+    early error != mark.Fault.none.raw() => reject(error)
+    early input.body.len() != 0 => reject(mark.Fault.state.raw())
+    claim.build(input, &canonical.payload)
 }
 
 Proof : Self {

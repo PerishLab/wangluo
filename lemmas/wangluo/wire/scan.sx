@@ -1,0 +1,156 @@
+import wangluo.wire.{chunk, code, header, sse, token}
+
+pub enum Tag: u8 {
+    other = 0
+    kind = 1
+    data = 2
+    last = 3
+    retry = 4
+    blank = 5
+}
+
+Tag : Copy {}
+
+pub struct Line {
+    pub span: code.Span
+    pub consumed: usize
+    pub tag: u8
+}
+
+Line : Copy {}
+
+pub struct Status {
+    pub version: u8
+    pub status: u16
+    pub consumed: usize
+}
+
+Status : Copy {}
+
+pub struct Block {
+    pub length: u64
+    pub consumed: usize
+}
+
+Block : Copy {}
+
+pub view Source {
+    pub bytes: &[u8]
+}
+
+Source : Copy {}
+
+fn stop(bytes: &[u8], limit: usize) -> Option<usize> {
+    const cap = token.clip(bytes.len(), limit, limit.into<u64>())
+    const at = token.find(&bytes[..cap], [code.Mark.feed.raw(), code.Mark.line.raw()])
+    early at + 2 > cap => Option.none
+    early bytes[at] != code.Mark.feed.raw() || bytes[at + 1] != code.Mark.line.raw() => Option.none
+    Option.some(at)
+}
+
+fn blank(width: usize) -> Line {
+    Line { span: code.Span { start: 0, end: 0, value: 0, stop: 0 }, consumed: width, tag: Tag.blank.raw() }
+}
+
+Line : Self {
+    pub fn name(self: Self, bytes: &[u8]) -> &[u8] {
+        &bytes[self.span.start..self.span.end]
+    }
+    pub fn value(self: Self, bytes: &[u8]) -> &[u8] {
+        &bytes[self.span.value..self.span.stop]
+    }
+}
+
+Source : Self {
+    pub fn response(self: Self) -> Option<Status> {
+        const end = stop(self.bytes, header.bytes)?
+        const line = &self.bytes[..end]
+        const version = header.prefix(line)?
+        const status = header.status(line)?
+        Option.some(Status { version, status, consumed: end + 2 })
+    }
+    pub fn request(self: Self) -> Option<Line> {
+        const width: usize = 8
+        const end = stop(self.bytes, header.bytes)?
+        early end <= width + 2 => Option.none
+        const split = end - width - 1
+        early self.bytes[split] != code.Mark.space.raw() => Option.none
+        const version = header.prefix(&self.bytes[split + 1..end])?
+        const cut = token.locate(&self.bytes[..split], code.Mark.space.raw())?
+        early !token.word(&self.bytes[..cut]) || !token.target(&self.bytes[cut + 1..split]) => Option.none
+        const span = code.Span { start: 0, end: cut, value: cut + 1, stop: split }
+        Option.some(Line { span, consumed: end + 2, tag: version })
+    }
+    pub fn field(self: Self, used: usize, count: usize) -> Option<Line> {
+        early used >= header.bytes => Option.none
+        const end = stop(self.bytes, header.bytes - used)?
+        early end == 0 => Option.some(blank(2))
+        const span = header.field(&self.bytes[..end], count)?
+        Option.some(Line { span, consumed: end + 2, tag: Tag.other.raw() })
+    }
+    pub fn block(self: Self) -> Option<Block> {
+        const end = stop(self.bytes, chunk.bytes)?
+        const length = chunk.parse(&self.bytes[..end + 2])?
+        Option.some(Block { length, consumed: end + 2 })
+    }
+    pub fn event(self: Self) -> Option<Line> {
+        let cursor = Event.start(0)
+        early !cursor.read(self.bytes) => Option.none
+        const span = code.Span { start: 0, end: cursor.split, value: cursor.value, stop: cursor.end }
+        Option.some(Line { span, consumed: cursor.next, tag: cursor.tag })
+    }
+}
+
+pub struct Event {
+    pub begin: usize
+    pub split: usize
+    pub value: usize
+    pub end: usize
+    pub next: usize
+    pub tag: u8
+}
+
+fn boundary(bytes: &[u8], start: usize, limit: usize) -> usize {
+    let at = start
+    const zero = u8x32.splat(0)
+    const line = u8x32.splat(code.Mark.line.raw()) ^ zero
+    const feed = u8x32.splat(code.Mark.feed.raw()) ^ zero
+    loop {
+        early limit - at < 32 => break
+        const chunk = u8x32.load(bytes, at)
+        const mask = (chunk.equal(line) | chunk.equal(feed)).mask()
+        early mask != 0 => at + mask.trailing().as<usize>()
+        at += 32
+    }
+    for index in at..limit {
+        early bytes[index] == code.Mark.line.raw() || bytes[index] == code.Mark.feed.raw() => index
+    }
+    limit
+}
+
+Event : Self {
+    pub fn start(at: usize) -> Event {
+        Event { begin: at, split: at, value: at, end: at, next: at, tag: Tag.other.raw() }
+    }
+    pub fn read(self: &var Self, bytes: &[u8]) -> bool {
+        const start = self.next
+        early start >= bytes.len() => false
+        const limit = token.clip(bytes.len(), start + sse.line + 1, bytes.len().into<u64>())
+        const end = boundary(bytes, start, limit)
+        early end == limit => false
+        const paired = bytes[end] == code.Mark.feed.raw() && end + 1 < bytes.len() && bytes[end + 1] == code.Mark.line.raw()
+        self.next = end + 1 + token.one(paired)
+        self.begin = start
+        self.end = end
+        self.split = start
+        self.value = start
+        self.tag = Tag.blank.raw()
+        early start == end => true
+        const split = start + token.find(&bytes[start..end], [code.Mark.colon.raw(), code.Mark.colon.raw()])
+        const base = split + token.one(split < end)
+        self.split = split
+        self.value = base + token.one(base < end && bytes[base] == code.Mark.space.raw())
+        self.tag = sse.field(&bytes[start..split])
+        true
+    }
+}

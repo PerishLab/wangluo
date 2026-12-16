@@ -65,14 +65,42 @@ pub fn token(byte: u8) -> bool {
 
 pub fn word(bytes: &[u8]) -> bool {
     early bytes.len() == 0 => false
-    for index in 0..bytes.len() {
+    let at: usize = 0
+    const zero = u8x32.splat(0)
+    const upper = u8x32.splat(code.Mark.upper.raw()) ^ zero
+    const lower = u8x32.splat(code.Mark.lower.raw()) ^ zero
+    const digits = u8x32.splat(code.Mark.zero.raw()) ^ zero
+    const alpha = u8x32.splat(high - code.Mark.upper.raw() + 1) ^ zero
+    const span = u8x32.splat(code.Mark.nine.raw() - code.Mark.zero.raw() + 1) ^ zero
+    const dash = u8x32.splat(code.Mark.dash.raw()) ^ zero
+    loop {
+        early bytes.len() - at < 32 => break
+        const chunk = u8x32.load(bytes, at)
+        const letters = (chunk - upper).above(alpha) & (chunk - lower).above(alpha)
+        const rest = letters & (chunk - digits).above(span) & chunk.equal(dash).invert()
+        early rest.mask() != 0 => break
+        at += 32
+    }
+    for index in at..bytes.len() {
         early !token(bytes[index]) => false
     }
     true
 }
 
 pub fn clean(bytes: &[u8]) -> bool {
-    for index in 0..bytes.len() {
+    let at: usize = 0
+    const zero = u8x32.splat(0)
+    const space = u8x32.splat(code.Mark.space.raw() - 1) ^ zero
+    const drop = u8x32.splat(code.Mark.drop.raw()) ^ zero
+    const pad = u8x32.splat(code.Mark.pad.raw()) ^ zero
+    loop {
+        early bytes.len() - at < 32 => break
+        const chunk = u8x32.load(bytes, at)
+        const bad = (space.above(chunk) & chunk.equal(pad).invert()) | chunk.equal(drop)
+        early bad.mask() != 0 => false
+        at += 32
+    }
+    for index in at..bytes.len() {
         const byte = bytes[index]
         early byte == code.Mark.null.raw() || byte == code.Mark.line.raw() || byte == code.Mark.feed.raw() => false
         early byte == code.Mark.drop.raw() => false
@@ -84,17 +112,40 @@ pub fn clean(bytes: &[u8]) -> bool {
 pub fn ended(bytes: &[u8]) -> bool {
     early bytes.len() < 2 => false
     early bytes[bytes.len() - 2] != code.Mark.feed.raw() => false
-    for index in 0..bytes.len() - 2 {
-        early bytes[index] == code.Mark.feed.raw() => false
+    find(bytes, [code.Mark.feed.raw(), code.Mark.feed.raw()]) == bytes.len() - 2
+}
+
+pub fn find(bytes: &[u8], pair: [u8; 2]) -> usize {
+    const first = pair[0]
+    const second = pair[1]
+    const zero = u8x32.splat(0)
+    const left = u8x32.splat(first) ^ zero
+    const right = u8x32.splat(second) ^ zero
+    let at: usize = 0
+    loop {
+        early bytes.len() - at < 32 => break
+        const chunk = u8x32.load(bytes, at)
+        const stop = (chunk.equal(left) | chunk.equal(right)).mask()
+        early stop != 0 => at + stop.trailing().as<usize>()
+        at += 32
     }
-    true
+    for index in at..bytes.len() {
+        early bytes[index] == first || bytes[index] == second => index
+    }
+    bytes.len()
 }
 
 pub fn locate(bytes: &[u8], mark: u8) -> Option<usize> {
-    for index in 0..bytes.len() {
-        early bytes[index] == mark => Option.some(index)
-    }
+    const index = find(bytes, [mark, mark])
+    early index < bytes.len() => Option.some(index)
     Option.none
+}
+
+pub fn gather(input: &[u8], output: &var [u8]) -> usize {
+    const limit = clip(input.len(), output.len(), ceiling)
+    const size = find(&input[..limit], [code.Mark.line.raw(), code.Mark.null.raw()])
+    output[..size].copy(&input[..size])
+    size
 }
 
 pub fn trim(bytes: &[u8]) -> code.Range {

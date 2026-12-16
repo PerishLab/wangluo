@@ -1,7 +1,7 @@
 import wangluo.client.{pool, port, rest}
-import wangluo.object.{mark, order, response, session}
+import wangluo.object.{mark, order, response, scope, session, stream}
 import wangluo.secure.alert
-import wangluo.wire.code
+import wangluo.wire.{code, token}
 
 enum Limit: usize {
     chunk = 4096
@@ -19,6 +19,61 @@ pub view Task {
 }
 
 Task : Copy {}
+
+pub interface Source {
+    fn read(self: &var Self, target: &var [u8]) -> port.Outcome
+}
+
+pub view Upload {
+    pub source: &var Source
+    pub length: u64
+    pub task: Task
+    pub wire: &var port.Wire
+}
+
+fn fill(source: &var Source, buffer: &var [u8]) -> u8 {
+    let at: usize = 0
+    loop {
+        early at == buffer.len() => break port.Error.none.raw()
+        const got = source.read(&var buffer[at..])
+        early got.error != port.Error.none.raw() => break got.error
+        early got.count == 0 || got.count > buffer.len() - at => break port.Error.object.raw()
+        at += got.count
+    }
+}
+
+fn deliver(job: &var Upload, active: &var pool.Pool) -> Option<u8> {
+    let buffer = List.filled(stream.chunk, zero)
+    let state = job.task.plan.upload(job.task.grant, job.length, &var buffer[..scope.limit])?
+    const sent = active.send(job.wire, &buffer[..state.used], job.task.due)
+    early sent != port.Error.none.raw() => Option.some(sent)
+    const result = pump(job, active, &var state.chain, &var buffer[..stream.chunk])
+    Option.some(result)
+}
+
+fn pump(job: &var Upload, active: &var pool.Pool, chain: &var stream.Chain, buffer: &var [u8]) -> u8 {
+    let left = job.length
+    const due = job.task.due
+    let head: [u8; 128] = [0; 128]
+    loop {
+        const take = token.clip(buffer.len(), stream.chunk, left)
+        const error = fill(job.source, &var buffer[..take])
+        early error != port.Error.none.raw() => break error
+        const used = switch chain.head(&buffer[..take], &var head) {
+            Option.some(found) => found
+            Option.none => 0
+        }
+        early used == 0 => break port.Error.object.raw()
+        const first = active.send(job.wire, &head[..used], due)
+        early first != port.Error.none.raw() => break first
+        early take == 0 => break active.send(job.wire, &stream.end, due)
+        const body = active.send(job.wire, &buffer[..take], due)
+        early body != port.Error.none.raw() => break body
+        const last = active.send(job.wire, &stream.end, due)
+        early last != port.Error.none.raw() => break last
+        left -= take.into<u64>()
+    }
+}
 
 pub struct Answer {
     pub status: u16
@@ -125,14 +180,29 @@ Store : Self {
         early step.stage == code.Stage.done.raw() => self.build(active, written)
         fail(port.Error.closed.raw(), active.alert())
     }
+    pub fn upload(self: &var Self, job: &var Upload, sink: &var rest.Sink) -> Answer {
+        early !sink.pool.ready() => fail(port.Error.invalid.raw(), alert.Code.none.raw())
+        *self = Store.create()
+        early !self.node.accept() => fail(port.Error.object.raw(), alert.Code.none.raw())
+        sink.pool.mark(false)
+        const sent = switch deliver(job, sink.pool) {
+            Option.some(found) => found
+            Option.none => port.Error.object.raw()
+        }
+        early sent != port.Error.none.raw() => fail(sent, sink.pool.alert())
+        self.receive(job.wire, job.task.due, sink)
+    }
     pub fn run(self: &var Self, wire: &var port.Wire, task: Task, sink: &var rest.Sink) -> Answer {
         early !sink.pool.ready() => fail(port.Error.invalid.raw(), alert.Code.none.raw())
         early !self.reset(task.grant, task.plan) => fail(port.Error.object.raw(), alert.Code.none.raw())
         const sent = self.send(sink.pool, wire, task)
         early sent != port.Error.none.raw() => fail(sent, sink.pool.alert())
+        self.receive(wire, task.due, sink)
+    }
+    fn receive(self: &var Self, wire: &var port.Wire, due: u64, sink: &var rest.Sink) -> Answer {
         let written: usize = 0
         for turn in 0..Limit.turns.raw() {
-            const got = sink.pool.receive(wire, &var self.scratch[..Limit.chunk.raw()], task.due)
+            const got = sink.pool.receive(wire, &var self.scratch[..Limit.chunk.raw()], due)
             early got.error != port.Error.none.raw() => fail(got.error, sink.pool.alert())
             early got.count == 0 => self.ended(sink.pool, written)
             const fed = drain(&self.scratch[..got.count], &var sink.output[written..], &var self.node)

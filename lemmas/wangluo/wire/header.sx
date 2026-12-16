@@ -32,9 +32,9 @@ pub struct Parser {
     fault: u8
 }
 
-fn prefix(line: &[u8]) -> Option<u8> {
+pub fn prefix(line: &[u8]) -> Option<u8> {
     const banner: [u8; 7] = [72, 84, 84, 80, 47, 49, 46]
-    const head: usize = 12
+    const head: usize = 8
     early line.len() < head => Option.none
     early !alert.same(&line[..banner.len()], &banner) => Option.none
     const minor = line[banner.len()]
@@ -43,9 +43,10 @@ fn prefix(line: &[u8]) -> Option<u8> {
     Option.none
 }
 
-fn status(line: &[u8]) -> Option<u16> {
+pub fn status(line: &[u8]) -> Option<u16> {
     const start: usize = 8
     const digits: usize = 3
+    early line.len() < start + 1 + digits => Option.none
     let at = start
     early line[at] != code.Mark.space.raw() => Option.none
     at += 1
@@ -88,6 +89,13 @@ fn parse(buffer: &[u8], start: usize, end: usize, count: usize) -> Parsed {
     const base = start + colon + 1
     const span = code.Span { start, end: start + colon, value: base + trim.start, stop: base + trim.end }
     Parsed { span, fault: code.Fault.none.raw() }
+}
+
+pub fn field(line: &[u8], count: usize) -> Option<code.Span> {
+    early line.len() == 0 || line.len() > bytes => Option.none
+    const parsed = parse(line, 0, line.len(), count)
+    early parsed.fault != code.Fault.none.raw() => Option.none
+    Option.some(parsed.span)
 }
 
 fn save(spans: &var [u8], index: usize, span: code.Span) {
@@ -199,9 +207,13 @@ Parser : Self {
     pub fn feed(self: &var Self, input: &[u8]) -> Step {
         early self.meta.stage == code.Stage.done.raw() || self.meta.stage == code.Stage.failed.raw() => Step { consumed: 0, stage: self.meta.stage, fault: self.fault }
         let consumed: usize = 0
-        for index in 0..input.len() {
+        loop {
+            const size = token.gather(&input[consumed..], &var self.buffer[self.meta.used..bytes])
+            self.meta.used += size
+            consumed += size
+            early consumed == input.len() => break
+            self.push(input[consumed])
             consumed += 1
-            self.push(input[index])
             early self.meta.stage == code.Stage.done.raw() || self.meta.stage == code.Stage.failed.raw() => break
         }
         Step { consumed, stage: self.meta.stage, fault: self.fault }
