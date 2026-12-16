@@ -8,12 +8,13 @@
 
 ## Responsibility
 
-Wangluo（正式封域 / Standing Bailiwick，`Project #19 · Simplex · Wenzi / Enigma / Wangluo`）拥有面向纯 `.sx` 的现代在线传输协议栈与非阻塞网络客户端 Lemma `perish/wangluo`。根 `simplex.toml`（`simplex.workspace/v1`）声明 `lemmas/wangluo` 成员；外部单元测试规格归档于 `https://specs.wangluo.perish.uk`，公开源码包与机械印章经 Wharf 受控发布至 `https://simplex.perish.uk/perish/wangluo/<x.y.z>/<channel>/{source.tar, seal.toml}`，发行元数据归档于 `https://releases.wangluo.perish.uk`。
+Wangluo（正式封域 / Standing Bailiwick，`Project #19 · Simplex · Wenzi / Enigma / Wangluo`）拥有面向纯 `.sx` 的现代在线传输协议栈、非阻塞网络客户端与 HTTP/1.1 服务端 Lemma `perish/wangluo`。根 `simplex.toml`（`simplex.workspace/v1`）声明 `lemmas/wangluo` 成员；外部单元测试规格归档于 `https://specs.wangluo.perish.uk`，公开源码包与机械印章经 Wharf 受控发布至 `https://simplex.perish.uk/perish/wangluo/<x.y.z>/<channel>/{source.tar, seal.toml}`，发行元数据归档于 `https://releases.wangluo.perish.uk`。
 
 - **Endpoint & Resolver**：纯 `.sx` 网络端点模型、DNS 报文编解码、防压缩指针环路校验与有界域名解析状态机。
 - **Certificate & Trust**：独立 X.509 ASN.1 DER 解析、显式根信任锚、证书链路径验证、SAN 域名匹配与 EKU 严格校验状态机。
 - **Transport（TLS 1.3 Sans-I/O）**：唯 TLS 1.3 记录层与握手状态机，物理拒止 TLS `<= 1.2` 与静态 RSA 密钥交换，预留 QUIC 密钥导出槽位。
 - **HTTP、SSE、SigV4 & Reactor**：HTTP/1.1 流式分块解析与长连接复用、SSE 事件帧流、AWS S3 SigV4 规范化请求签名与分块流式上传，以及咬合三端非阻塞 Socket Reactor 与 `.race(Deadline)` 的端到端在线客户端。
+- **HTTP/1.1 Server**：`server/` 负责有界保活槽位、请求切片、定长与分块响应及 SSE 推送。`edge/listener.sx` 与 `edge/server.sx` 负责监听、完成式收发、超时与关闭。
 
 ## Invariants
 

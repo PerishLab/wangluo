@@ -1,0 +1,132 @@
+import clock
+import net
+import wangluo.server.{event, policy, pool, reader, response}
+
+const zero: u8 = 0
+const reserve: usize = 256
+
+pub struct Link {
+    wire: net.Socket
+    slot: pool.Slot
+    closed: bool
+}
+
+async fn deliver(wire: &var net.Socket, bytes: &[u8], due: u64) -> Result<usize, Fault> {
+    let at: usize = 0
+    loop {
+        early at >= bytes.len() => break
+        const sent = net.send(wire, &bytes[at..], due).await?
+        early sent == 0 => Result.err(Fault.end)
+        at += sent
+    }
+    Result.ok(at)
+}
+
+fn size(width: Option<usize>) -> Result<usize, Fault> {
+    switch width {
+        Option.some(count) => Result.ok(count)
+        Option.none => Result.err(Fault.full)
+    }
+}
+
+Link : Self {
+    pub fn open(wire: net.Socket, slot: pool.Slot) -> Link {
+        Link { wire, slot, closed: false }
+    }
+    pub fn release(self: Self) -> pool.Slot {
+        const slot = self.slot
+        switch net.close(self.wire) {
+            Result.ok(count) => slot
+            Result.err(fault) => slot
+        }
+    }
+    pub fn drain(self: &var Self) {
+        self.slot.drain()
+    }
+    pub fn keep(self: &Self, input: &reader.Reader) -> bool {
+        !self.closed && self.slot.keep() && input.keep()
+    }
+    pub async fn send(self: &var Self, bytes: &[u8]) -> Result<usize, Fault> {
+        early self.closed => Result.err(Fault.end)
+        const due = self.slot.write(clock.steady()?)
+        self.closed = true
+        const sent = deliver(&var self.wire, bytes, due).await?
+        self.closed = false
+        Result.ok(sent)
+    }
+    async fn refuse(self: &var Self, step: u16) -> Result<u16, Fault> {
+        let bytes = List.filled(reserve, zero)
+        const width = size(response.refuse(step, &var bytes))?
+        early self.send(&bytes[..width]).await? != width => Result.err(Fault.fault)
+        self.closed = true
+        Result.ok(step)
+    }
+    async fn receive(self: &var Self, input: &var reader.Reader) -> Result<usize, Fault> {
+        const due = self.slot.due()
+        self.closed = true
+        const got = net.recv(&var self.wire, input.writable(), due).await?
+        early got == 0 => Result.err(Fault.end)
+        early !input.produce(got) => Result.err(Fault.full)
+        self.closed = false
+        Result.ok(got)
+    }
+    fn start(self: &var Self, input: &reader.Reader, now: u64) {
+        early !input.buffered()
+        self.slot.read(now)
+    }
+    pub async fn next(self: &var Self, input: &var reader.Reader) -> Result<u16, Fault> {
+        early self.closed => Result.err(Fault.end)
+        early self.slot.idle() && !self.slot.keep() => Result.err(Fault.end)
+        loop {
+            const now = clock.steady()?
+            early self.slot.expired(now) => break Result.err(Fault.expired)
+            self.start(input, now)
+            const step = input.poll()
+            early step > policy.Step.closed.raw() => break self.refuse(step).await
+            early step != policy.Step.read.raw() => break Result.ok(step)
+            early self.receive(input).await? == 0 => break Result.err(Fault.end)
+            self.slot.read(clock.steady()?)
+        }
+    }
+    pub fn finish(self: &var Self, input: &var reader.Reader) -> Result<bool, Fault> {
+        early input.poll() != policy.Step.done.raw() => Result.err(Fault.denied)
+        self.closed = !self.keep(input)
+        early !input.advance() => Result.err(Fault.fault)
+        early self.closed => Result.ok(false)
+        Result.ok(self.slot.wait(clock.steady()?))
+    }
+    fn response(self: &var Self, keep: bool) {
+        early keep
+        self.drain()
+    }
+    pub async fn head(self: &var Self, plan: response.Plan, output: &var [u8]) -> Result<usize, Fault> {
+        early plan.keep && !self.slot.keep() => Result.err(Fault.denied)
+        const count = size(plan.write(output))?
+        self.response(plan.keep)
+        self.send(&output[..count]).await
+    }
+    pub async fn push(self: &var Self, frame: event.Event, output: &var [u8]) -> Result<usize, Fault> {
+        switch frame.chunk(output) {
+            Option.some(span) => self.send(&output[span.start..span.end]).await
+            Option.none => Result.err(Fault.full)
+        }
+    }
+    pub async fn chunk(self: &var Self, bytes: &[u8]) -> Result<usize, Fault> {
+        let raw: [u8; 18] = [0; 18]
+        const count = size(response.prefix(bytes.len(), &var raw))?
+        const end: [u8; 2] = [13, 10]
+        early self.closed => Result.err(Fault.end)
+        const due = self.slot.write(clock.steady()?)
+        self.closed = true
+        const head = deliver(&var self.wire, &raw[..count], due).await?
+        const body = deliver(&var self.wire, bytes, due).await?
+        const tail = deliver(&var self.wire, &end, due).await?
+        self.closed = false
+        Result.ok(head + body + tail)
+    }
+    pub async fn end(self: &var Self) -> Result<usize, Fault> {
+        let raw: [u8; 5] = [0; 5]
+        const count = size(response.finish(&var raw))?
+        self.send(&raw[..count]).await
+    }
+}

@@ -1,0 +1,150 @@
+import wangluo.server.{body, policy, request}
+import wangluo.wire.{code, header, ring, token}
+
+const zero: u8 = 0
+
+struct Store {
+    bytes: List<u8>
+    used: usize
+    pending: usize
+    payload: bool
+}
+
+pub struct Reader {
+    input: ring.Ring
+    head: request.Head
+    body: body.Decoder
+    store: Store
+    limits: policy.Limits
+    step: u16
+}
+
+Store : Self {
+    fn reset(self: &var Self, payload: bool) {
+        self.used = 0
+        self.pending = 0
+        self.payload = payload
+    }
+    fn copy(self: &var Self, bytes: &[u8]) -> usize {
+        const room = self.bytes.len() - self.used
+        const width = token.clip(bytes.len(), room, room.into<u64>())
+        self.bytes[self.used..self.used + width].copy(&bytes[..width])
+        self.used += width
+        width
+    }
+    fn parse(self: &var Self, head: &var request.Head, bytes: &[u8], limits: policy.Limits) -> u16 {
+        const cut = switch token.locate(bytes, code.Mark.line.raw()) {
+            Option.some(at) => at + 1
+            Option.none => bytes.len()
+        }
+        self.pending = self.copy(&bytes[..cut])
+        head.parse(&self.bytes[..self.used], limits)
+    }
+}
+
+Reader : Self {
+    pub fn create(size: usize, limits: policy.Limits) -> Option<Reader> {
+        early !limits.valid() || size == 0 => Option.none
+        const store = Store { bytes: List.filled(limits.line + limits.bytes, zero), used: 0, pending: 0, payload: false }
+        Option.some(Reader { input: ring.Ring.create(size), head: request.Head.create(), body: body.Decoder.create(), store, limits, step: policy.Step.read.raw() })
+    }
+    pub fn buffered(self: &Self) -> bool {
+        self.input.count() > 0
+    }
+    pub fn writable(self: &var Self) -> &var [u8] {
+        self.input.writable()
+    }
+    pub fn produce(self: &var Self, count: usize) -> bool {
+        early self.step != policy.Step.read.raw() || count > self.input.writable().len() => false
+        self.input.produce(count)
+    }
+    fn direct(self: &var Self) -> u16 {
+        const next = self.head.parse(self.input.readable(), self.limits)
+        self.store.pending = self.head.used
+        early next != policy.Step.read.raw() => next
+        self.store.pending = self.store.copy(self.input.readable())
+        next
+    }
+    fn parse(self: &var Self) -> u16 {
+        early self.store.used == 0 => self.direct()
+        self.store.parse(&var self.head, self.input.readable(), self.limits)
+    }
+    fn scan(self: &var Self) -> u16 {
+        loop {
+            early self.input.count() == 0 => break policy.Step.read.raw()
+            const next = self.parse()
+            early next != policy.Step.read.raw() => break next
+            early self.store.pending == 0 || !self.input.consume(self.store.pending) => break policy.Step.invalid.raw()
+        }
+    }
+    pub fn poll(self: &var Self) -> u16 {
+        early self.step != policy.Step.read.raw() => self.step
+        early self.store.payload => self.payload()
+        self.step = self.scan()
+        self.step
+    }
+    fn payload(self: &var Self) -> u16 {
+        self.step = self.body.poll(&var self.input)
+        self.step
+    }
+    pub fn bytes(self: &Self) -> &[u8] {
+        early self.step != policy.Step.head.raw() => &self.store.bytes[..0]
+        early self.store.used > 0 => &self.store.bytes[..self.head.used]
+        &self.input.readable()[..self.head.used]
+    }
+    pub fn method(self: &Self) -> &[u8] {
+        early self.step != policy.Step.head.raw() => &self.store.bytes[..0]
+        self.head.method(self.bytes())
+    }
+    pub fn target(self: &Self) -> &[u8] {
+        early self.step != policy.Step.head.raw() => &self.store.bytes[..0]
+        self.head.target(self.bytes())
+    }
+    pub fn headers(self: &Self) -> header.Index {
+        early self.step != policy.Step.head.raw() => header.Index { spans: &self.store.bytes[..0], count: 0 }
+        self.head.fields()
+    }
+    pub fn header(self: &Self, index: usize) -> Option<code.Span> {
+        self.headers().span(index)
+    }
+    pub fn find(self: &Self, want: &[u8]) -> Option<&[u8]> {
+        const span = self.headers().locate(self.bytes(), want)?
+        Option.some(&self.bytes()[span.value..span.stop])
+    }
+    pub fn keep(self: &Self) -> bool {
+        self.step < policy.Step.closed.raw() && self.head.frame.keep
+    }
+    pub fn data(self: &Self) -> &[u8] {
+        early self.step != policy.Step.data.raw() => &self.store.bytes[..0]
+        const width = self.body.width(self.input.readable().len())
+        &self.input.readable()[..width]
+    }
+    fn begin(self: &var Self) -> bool {
+        early !self.input.consume(self.store.pending) => false
+        self.body.start(self.head.frame, self.limits.body)
+        self.store.reset(true)
+        self.step = policy.Step.read.raw()
+        true
+    }
+    fn consume(self: &var Self) -> bool {
+        const width = self.data().len()
+        early !self.input.consume(width) => false
+        self.body.consume(width)
+        self.step = policy.Step.read.raw()
+        true
+    }
+    fn finish(self: &var Self) -> bool {
+        self.step = policy.Step.closed.raw()
+        early !self.head.frame.keep => true
+        self.head.reset()
+        self.store.reset(false)
+        self.step = policy.Step.read.raw()
+        true
+    }
+    pub fn advance(self: &var Self) -> bool {
+        early self.step == policy.Step.head.raw() => self.begin()
+        early self.step == policy.Step.data.raw() => self.consume()
+        early self.step == policy.Step.done.raw() => self.finish()
+        false
+    }
+}

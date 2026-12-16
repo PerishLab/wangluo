@@ -1,0 +1,88 @@
+import wangluo.name.text
+import wangluo.wire.{code, header, token}
+
+pub const capacity: usize = 64
+
+pub enum Step: u16 {
+    read = 0
+    head = 1
+    data = 2
+    done = 3
+    closed = 4
+    invalid = 400
+    large = 413
+    fields = 431
+}
+
+Step : Copy {}
+
+pub struct Limits {
+    pub line: usize
+    pub count: usize
+    pub bytes: usize
+    pub body: u64
+}
+
+Limits : Copy {}
+
+Limits : Self {
+    pub fn valid(self: Self) -> bool {
+        early self.line == 0 || self.line > header.bytes => false
+        early self.count == 0 || self.count > capacity => false
+        self.bytes > 0 && self.bytes <= header.bytes
+    }
+}
+
+pub struct Frame {
+    pub host: bool
+    pub keep: bool
+    pub mode: u8
+    pub length: u64
+}
+
+Frame : Copy {}
+
+fn closed(value: &[u8]) -> bool {
+    const stop: [u8; 5] = [99, 108, 111, 115, 101]
+    let start: usize = 0
+    for index in 0..value.len() + 1 {
+        early index < value.len() && value[index] != code.Mark.comma.raw() => continue
+        const trim = token.trim(&value[start..index])
+        const item = &value[start + trim.start..start + trim.end]
+        early !token.word(item) || text.equal(item, &stop) => true
+        start = index + 1
+    }
+    false
+}
+
+Frame : Self {
+    pub fn reset(self: &var Self) {
+        self.host = false
+        self.keep = true
+        self.mode = code.Body.none.raw()
+        self.length = 0
+    }
+    fn record(self: &var Self, value: &[u8]) -> bool {
+        early self.mode != code.Body.none.raw() => false
+        switch token.parse(value, false) {
+            Option.some(length) => {
+                self.length = length
+                self.mode = code.Body.fixed.raw()
+                true
+            }
+            Option.none => false
+        }
+    }
+    pub fn accept(self: &var Self, name: &[u8], value: &[u8]) -> bool {
+        const link: [u8; 10] = [99, 111, 110, 110, 101, 99, 116, 105, 111, 110]
+        const coding: [u8; 7] = [99, 104, 117, 110, 107, 101, 100]
+        const kind = token.framed(name)
+        early kind == 2 => self.record(value)
+        early kind == 1 && (self.host || !token.host(value, false)) => false
+        self.host = self.host || kind == 1
+        early kind == 3 && (self.mode != code.Body.none.raw() || !text.equal(value, &coding)) => false
+        self.mode = token.pick(kind == 3, code.Body.chunk.raw(), self.mode)
+        self.keep = self.keep && !(text.equal(name, &link) && closed(value))
+        true
+    }
+}

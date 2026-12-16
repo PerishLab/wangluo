@@ -1,0 +1,115 @@
+import wangluo.server.policy
+import wangluo.wire.{code, header, scan, token}
+
+const zero: u8 = 0
+
+pub struct Head {
+    pub frame: policy.Frame
+    pub used: usize
+    count: usize
+    checked: usize
+    line: usize
+    spans: List<u8>
+}
+
+fn shift(span: code.Span, base: usize) -> code.Span {
+    code.Span { start: base + span.start, end: base + span.end, value: base + span.value, stop: base + span.stop }
+}
+
+fn valid(line: scan.Line, bytes: &[u8]) -> bool {
+    early line.tag != code.Version.one.raw() => false
+    const target = line.value(bytes)
+    early target == "*" => line.name(bytes) == "OPTIONS"
+    early line.name(bytes) == "CONNECT" => target[0] != code.Mark.slash.raw()
+    target[0] == code.Mark.slash.raw()
+}
+
+Head : Self {
+    pub fn create() -> Head {
+        const spans = List.filled((policy.capacity + 1) * header.stride, zero)
+        const frame = policy.Frame { host: false, keep: true, mode: code.Body.none.raw(), length: 0 }
+        Head { frame, used: 0, count: 0, checked: 0, line: 0, spans }
+    }
+    pub fn reset(self: &var Self) {
+        self.frame.reset()
+        self.used = 0
+        self.checked = 0
+        self.count = 0
+        self.line = 0
+    }
+    pub fn method(self: &Self, bytes: &[u8]) -> &[u8] {
+        const span = self.prefix()
+        &bytes[span.start..span.end]
+    }
+    pub fn target(self: &Self, bytes: &[u8]) -> &[u8] {
+        const span = self.prefix()
+        &bytes[span.value..span.stop]
+    }
+    fn prefix(self: &Self) -> code.Span {
+        (header.Index { spans: &self.spans, count: 1 }).load(0)
+    }
+    pub fn fields(self: &Self) -> header.Index {
+        header.Index { spans: &self.spans[header.stride..(self.count + 1) * header.stride], count: self.count }
+    }
+    fn start(self: &var Self, line: scan.Line, bytes: &[u8]) -> u16 {
+        early !valid(line, bytes) => policy.Step.invalid.raw()
+        header.save(&var self.spans, 0, line.span)
+        self.line = line.consumed
+        self.used = line.consumed
+        policy.Step.read.raw()
+    }
+    fn field(self: &var Self, source: scan.Source, limits: policy.Limits) -> u16 {
+        early self.used == 0 => self.request(source)
+        const used = self.used - self.line
+        early source.bytes.len() > 2 && self.count >= limits.count => policy.Step.fields.raw()
+        switch source.field(used, self.count) {
+            Option.some(line) => self.store(source, line, limits.body)
+            Option.none => policy.Step.invalid.raw()
+        }
+    }
+    fn request(self: &var Self, source: scan.Source) -> u16 {
+        switch source.request() {
+            Option.some(line) => self.start(line, source.bytes)
+            Option.none => policy.Step.invalid.raw()
+        }
+    }
+    fn finish(self: &Self, body: u64) -> u16 {
+        early !self.frame.host => policy.Step.invalid.raw()
+        early self.frame.length > body => policy.Step.large.raw()
+        policy.Step.head.raw()
+    }
+    fn store(self: &var Self, source: scan.Source, line: scan.Line, body: u64) -> u16 {
+        const base = self.used
+        self.used += line.consumed
+        early line.tag == scan.Tag.blank.raw() => self.finish(body)
+        early !self.frame.accept(line.name(source.bytes), line.value(source.bytes)) => policy.Step.invalid.raw()
+        header.save(&var self.spans, self.count + 1, shift(line.span, base))
+        self.count += 1
+        policy.Step.read.raw()
+    }
+    fn limit(self: &Self, limits: policy.Limits) -> usize {
+        early self.used == 0 => limits.line
+        self.line + limits.bytes
+    }
+    fn overflow(self: &Self) -> u16 {
+        early self.used == 0 => policy.Step.invalid.raw()
+        policy.Step.fields.raw()
+    }
+    pub fn parse(self: &var Self, bytes: &[u8], limits: policy.Limits) -> u16 {
+        early !limits.valid() => policy.Step.invalid.raw()
+        loop {
+            const cap = self.limit(limits)
+            early self.checked > cap || self.checked > bytes.len() => policy.Step.invalid.raw()
+            const end = token.clip(bytes.len(), cap, cap.into<u64>())
+            const at = self.checked + token.find(&bytes[self.checked..end], [code.Mark.feed.raw(), code.Mark.line.raw()])
+            early at < end && bytes[at] != code.Mark.feed.raw() => policy.Step.invalid.raw()
+            early at + 2 > cap => self.overflow()
+            self.checked = at
+            early at + 2 > end => policy.Step.read.raw()
+            const source = scan.Source { bytes: &bytes[self.used..at + 2] }
+            self.checked = at + 2
+            const step = self.field(source, limits)
+            early step != policy.Step.read.raw() => break step
+        }
+    }
+}

@@ -1,0 +1,64 @@
+import clock
+import net
+import wangluo.client.port
+import wangluo.edge.{server, socket}
+import wangluo.server.pool
+
+const shift: u16 = 8
+
+pub struct Listener {
+    wire: net.Socket
+    address: port.Address
+    bank: pool.Bank
+}
+
+fn create(limit: usize, budget: pool.Budget) -> Result<pool.Bank, Fault> {
+    switch pool.Bank.create(limit, budget) {
+        Option.some(bank) => Result.ok(bank)
+        Option.none => Result.err(Fault.denied)
+    }
+}
+
+fn bind(wire: &var net.Socket, address: port.Address, limit: usize) -> Result<port.Address, Fault> {
+    let raw: [u8; 18] = [0; 18]
+    const width = socket.encode(address, &var raw)
+    early width == 0 => Result.err(Fault.denied)
+    early net.bind(wire, &raw[..width])? != 0 => Result.err(Fault.fault)
+    early net.listen(wire, limit)? != 0 => Result.err(Fault.fault)
+    early net.local(wire, &var raw)? != width => Result.err(Fault.fault)
+    const high = raw[width - 2].into<u16>()
+    const low = raw[width - 1].into<u16>()
+    Result.ok(port.Address { host: address.host, port: (high << shift) | low })
+}
+
+Listener : Self {
+    pub fn open(address: port.Address, limit: usize, budget: pool.Budget) -> Result<Listener, Fault> {
+        const bank = create(limit, budget)?
+        let wire = net.open(socket.kind(address, false))?
+        const local = bind(&var wire, address, limit)?
+        Result.ok(Listener { wire, address: local, bank })
+    }
+    pub fn local(self: &Self) -> port.Address {
+        self.address
+    }
+    pub fn count(self: &Self) -> usize {
+        self.bank.count()
+    }
+    pub fn ready(self: &Self) -> bool {
+        self.bank.ready()
+    }
+    pub fn drain(self: &var Self) {
+        self.bank.drain()
+    }
+    pub fn release(self: &var Self, link: server.Link) -> bool {
+        self.bank.release(link.release())
+    }
+    pub async fn incoming(self: &var Self, due: u64) -> Result<server.Link, Fault> {
+        early !self.bank.ready() => Result.err(Fault.full)
+        const wire = net.incoming(&var self.wire, due).await?
+        switch self.bank.acquire(clock.steady()?) {
+            Option.some(slot) => Result.ok(server.Link.open(wire, slot))
+            Option.none => Result.err(Fault.full)
+        }
+    }
+}
