@@ -69,6 +69,13 @@ Session : Self {
         self.send.stage = code.Stage.failed.raw()
         false
     }
+    pub fn accept(self: &var Self) -> bool {
+        early self.state.stage != code.Stage.idle.raw() || !arm(false, &var self.reader) => self.fail(mark.Fault.state.raw())
+        self.state.stage = code.Stage.head.raw()
+        self.state.action = mark.Action.create.raw()
+        self.send.stage = code.Stage.done.raw()
+        true
+    }
     pub fn begin(self: &var Self, grant: mark.Credential, plan: order.Order) -> bool {
         const idle = self.state.stage == code.Stage.idle.raw()
         const ready = self.state.stage == code.Stage.done.raw() && self.reader.keep()

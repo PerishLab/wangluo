@@ -1,9 +1,10 @@
 import wangluo.client.{port, ticket}
 import wangluo.secure.{alert, offer, record, state, tls}
 import wangluo.trust.chain
-import wangluo.wire.token
+import wangluo.wire.{code, ring, token}
 
 enum Limit: usize {
+    capacity = 32768
     buffer = 20480
     frame = 16384
     send = 2048
@@ -44,8 +45,7 @@ view Core {
 
 struct Queue {
     data: List<u8>
-    start: usize
-    end: usize
+    cursor: ring.Cursor
     plain: usize
     limit: usize
 }
@@ -60,37 +60,33 @@ pub struct Channel {
 }
 
 Queue : Self {
-    fn reset(self: &var Self) {
-        self.start = 0
-        self.end = 0
-        self.plain = 0
-        self.limit = 0
-    }
-    fn shift(self: &var Self, count: usize) {
-        self.start += count
-        early count > 0
-        early self.start >= self.end => self.reset()
-        early self.start == 0
-        const left = self.end - self.start
-        for index in 0..left {
-            self.data[index] = self.data[self.start + index]
-        }
-        self.start = 0
-        self.end = left
-        self.plain = 0
-        self.limit = 0
-    }
     fn clear(self: &var Self) {
-        alert.wipe(&var self.data[..self.end])
-        self.reset()
+        alert.wipe(&var self.data[..Limit.capacity.raw() + Limit.buffer.raw()])
+        self.cursor.clear()
+        self.plain = 0
+        self.limit = 0
     }
     fn pull(self: &var Self, wire: &var port.Wire, due: u64) -> port.Outcome {
-        self.shift(0)
-        early self.end >= Limit.buffer.raw() => port.fail(port.Error.space.raw())
-        const got = wire.read(&var self.data[self.end..Limit.buffer.raw()], due)
+        const tail = self.cursor.tail()
+        early tail.start == tail.end => port.fail(port.Error.space.raw())
+        const got = wire.read(&var self.data[tail.start..tail.end], due)
         early got.error != port.Error.none.raw() => got
-        self.end += got.count
+        early got.count > tail.end - tail.start || !self.cursor.produce(got.count) => port.fail(port.Error.space.raw())
         got
+    }
+    fn window(self: &var Self) -> code.Range {
+        const head = self.cursor.head()
+        const count = self.cursor.count()
+        const first = head.end - head.start
+        early count == first || count < record.size => head
+        const extra = record.size - token.clip(first, record.size, count.into<u64>())
+        self.data[head.end..head.end + extra].copy(&self.data[..extra])
+        const frame = record.scan(&self.data[head.start..head.end + extra])
+        const width = record.size + frame.length
+        early frame.status == record.State.error.raw() => code.Range { start: head.start, end: head.end + extra }
+        early width <= first || count < width => head
+        self.data[head.end..head.start + width].copy(&self.data[..width - first])
+        code.Range { start: head.start, end: head.start + width }
     }
     fn serve(self: &var Self, output: &var [u8]) -> usize {
         const have = self.limit - self.plain
@@ -130,10 +126,6 @@ fn wipe(wire: &var Queue, core: &var tls.Client) {
     core.wipe()
 }
 
-fn shift(count: usize, queue: &var Queue) {
-    queue.shift(count)
-}
-
 fn pull(wire: &var port.Wire, due: u64, queue: &var Queue) -> port.Outcome {
     queue.pull(wire, due)
 }
@@ -144,13 +136,13 @@ fn serve(output: &var [u8], queue: &var Queue) -> usize {
 
 Channel : Self {
     pub fn create() -> Channel {
-        Channel { alert: alert.Code.none.raw(), error: port.Error.none.raw(), wire: Queue { data: List.filled(Limit.buffer.raw(), zero), start: 0, end: 0, plain: 0, limit: 0 }, out: List.filled(Limit.buffer.raw(), zero), core: tls.Client.start(), pass: ticket.Pass.create() }
+        Channel { alert: alert.Code.none.raw(), error: port.Error.none.raw(), wire: Queue { data: List.filled(Limit.capacity.raw() + Limit.buffer.raw(), zero), cursor: ring.Cursor.create(Limit.capacity.raw()), plain: 0, limit: 0 }, out: List.filled(Limit.buffer.raw(), zero), core: tls.Client.start(), pass: ticket.Pass.create() }
     }
     pub fn match(self: &Self, key: &[u8; 32]) -> bool {
         self.pass.match(key)
     }
     pub fn quiet(self: &Self) -> bool {
-        self.wire.plain == self.wire.limit && self.wire.start == self.wire.end
+        self.wire.plain == self.wire.limit && self.wire.cursor.count() == 0
     }
     pub fn resumed(self: &Self) -> bool {
         self.core.status().resumed
@@ -169,8 +161,9 @@ Channel : Self {
         error
     }
     fn step(self: &var Self, wire: &var port.Wire, rule: Rule) -> u8 {
-        const report = (Core { core: &var self.core }).intake(&self.wire.data[self.wire.start..self.wire.end], rule.policy, &var self.out[..Limit.send.raw()])
-        shift(report.consumed, &var self.wire)
+        const span = self.wire.window()
+        const report = (Core { core: &var self.core }).intake(&self.wire.data[span.start..span.end], rule.policy, &var self.out[..Limit.send.raw()])
+        early !self.wire.cursor.consume(report.consumed) => self.abort(wire, alert.Code.none.raw(), port.Error.secure.raw())
         const sent = port.flush(wire, &self.out[..report.produced], rule.due)
         early report.stage == alert.Stage.failed.raw() => self.abort(wire, report.alert, port.Error.secure.raw())
         early sent != port.Error.none.raw() => self.abort(wire, alert.Code.none.raw(), sent)
@@ -181,7 +174,7 @@ Channel : Self {
     fn consume(self: &var Self, wire: &var port.Wire, rule: Rule) -> u8 {
         for inner in 0..Limit.turns.raw() {
             early stage(&self.core) == alert.Stage.ready.raw() => port.Error.none.raw()
-            early self.wire.start >= self.wire.end => port.Error.none.raw()
+            early self.wire.cursor.count() == 0 => port.Error.none.raw()
             const code = self.step(wire, rule)
             early code == port.Error.space.raw() => port.Error.none.raw()
             early code != port.Error.none.raw() => code
@@ -255,11 +248,12 @@ Channel : Self {
     }
     fn pump(self: &var Self, wire: &var port.Wire, due: u64) -> port.Outcome {
         let note: [u8; 128] = [0; 128]
-        const report = (Core { core: &var self.core }).decode(&var self.wire.data[self.wire.start..self.wire.end], &var note)
+        const span = self.wire.window()
+        const report = (Core { core: &var self.core }).decode(&var self.wire.data[span.start..span.end], &var note)
         ticket.capture(&var self.pass, report.event, &self.core)
-        self.wire.plain = self.wire.start + record.size
+        self.wire.plain = span.start + record.size
         self.wire.limit = self.wire.plain
-        shift(report.consumed, &var self.wire)
+        early !self.wire.cursor.consume(report.consumed) => port.fail(self.abort(wire, alert.Code.none.raw(), port.Error.secure.raw()))
         const sent = port.flush(wire, &note[..report.produced], due)
         early report.stage == alert.Stage.failed.raw() => port.fail(self.abort(wire, report.alert, port.Error.secure.raw()))
         early sent != port.Error.none.raw() => port.fail(self.abort(wire, alert.Code.none.raw(), sent))
@@ -269,13 +263,13 @@ Channel : Self {
         port.fail(port.Error.none.raw())
     }
     fn closing(self: &var Self, wire: &var port.Wire) -> port.Outcome {
-        early self.wire.end > self.wire.start => port.fail(self.abort(wire, alert.Code.none.raw(), port.Error.closed.raw()))
+        early self.wire.cursor.count() > 0 => port.fail(self.abort(wire, alert.Code.none.raw(), port.Error.closed.raw()))
         wipe(&var self.wire, &var self.core)
         port.good(0)
     }
     fn next(self: &var Self, wire: &var port.Wire, output: &var [u8], due: u64) -> port.Outcome {
         for step in 0..Limit.turns.raw() {
-            early self.wire.end <= self.wire.start => port.fail(port.Error.space.raw())
+            early self.wire.cursor.count() == 0 => port.fail(port.Error.space.raw())
             const decoded = self.pump(wire, due)
             early decoded.error == port.Error.none.raw() && decoded.count > 0 => port.good(serve(output, &var self.wire))
             early decoded.error == port.Error.none.raw() && stage(&self.core) == alert.Stage.closed.raw() => port.good(0)

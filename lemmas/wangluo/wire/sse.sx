@@ -86,21 +86,17 @@ fn clean(bytes: &[u8]) -> bool {
     }
 }
 
-fn field(name: &[u8]) -> u8 {
-    const event: [u8; 5] = [101, 118, 101, 110, 116]
-    const payload: [u8; 4] = [100, 97, 116, 97]
-    const identity: [u8; 2] = [105, 100]
-    const retry: [u8; 5] = [114, 101, 116, 114, 121]
-    early alert.same(name, &event) => 1
-    early alert.same(name, &payload) => 2
-    early alert.same(name, &identity) => 3
-    early alert.same(name, &retry) => 4
+pub fn field(name: &[u8]) -> u8 {
+    early name == "data" => 2
+    early name == "event" => 1
+    early name == "id" => 3
+    early name == "retry" => 4
     0
 }
 
 fn write(source: &[u8], output: &var [u8]) -> Option<usize> {
     early output.len() < source.len() => Option.none
-    alert.copy(source, &var output[..source.len()])
+    output[..source.len()].copy(source)
     Option.some(source.len())
 }
 
@@ -132,14 +128,14 @@ Reader : Self {
     fn save(self: &var Self, start: usize, end: usize) {
         const width = end - start
         early width > kind => self.fail(code.Fault.limit.raw())
-        alert.copy(&self.line[start..end], &var self.kind[..width])
+        self.kind[..width].copy(&self.line[start..end])
         self.state.kind = width
     }
     fn join(self: &var Self, start: usize, end: usize) {
         const width = end - start
         self.data[self.state.data] = code.Mark.line.raw()
         self.state.data += 1
-        alert.copy(&self.line[start..end], &var self.data[self.state.data..self.state.data + width])
+        self.data[self.state.data..self.state.data + width].copy(&self.line[start..end])
         self.state.data += width
     }
     fn add(self: &var Self, start: usize, end: usize) {
@@ -147,7 +143,7 @@ Reader : Self {
         const extra = token.one(token.has(self.state.flags, Flag.filled.raw()))
         early self.state.data + extra + width > data => self.fail(code.Fault.limit.raw())
         early extra == 1 => self.join(start, end)
-        alert.copy(&self.line[start..end], &var self.data[self.state.data..self.state.data + width])
+        self.data[self.state.data..self.state.data + width].copy(&self.line[start..end])
         self.state.data += width
         self.state.flags = self.state.flags | Flag.filled.raw()
     }
@@ -155,7 +151,7 @@ Reader : Self {
         const width = end - start
         early !clean(&self.line[start..end])
         early width > last => self.fail(code.Fault.limit.raw())
-        alert.copy(&self.line[start..end], &var self.last[..width])
+        self.last[..width].copy(&self.line[start..end])
         self.state.last = width
     }
     fn record(self: &var Self, value: u64) {
@@ -259,12 +255,24 @@ Reader : Self {
         early !token.has(self.state.flags, Flag.ready.raw())
         self.clear()
     }
+    fn gather(self: &var Self, input: &[u8]) -> usize {
+        const phase = (self.state.flags >> Mask.shift.raw()) & Mask.done.raw()
+        early phase != Mask.done.raw() || token.has(self.state.flags, Flag.skip.raw()) => 0
+        const span = token.clip(input.len(), line - self.state.line, line.into<u64>())
+        const size = token.find(&input[..span], [code.Mark.line.raw(), code.Mark.feed.raw()])
+        self.line[self.state.line..self.state.line + size].copy(&input[..size])
+        self.state.line += size
+        size
+    }
     pub fn feed(self: &var Self, input: &[u8]) -> Step {
         early self.state.fault != code.Fault.none.raw() => Step { consumed: 0, stage: Stage.failed.raw(), fault: self.state.fault, retry: self.retry, delay: token.has(self.state.flags, Flag.delay.raw()) }
         self.reset()
         let consumed: usize = 0
-        for index in 0..input.len() {
-            const byte = input[index]
+        loop {
+            early consumed >= input.len() => break
+            consumed += self.gather(&input[consumed..])
+            early consumed == input.len() => break
+            const byte = input[consumed]
             consumed += 1
             const hit = self.intake(byte)
             early self.state.fault != code.Fault.none.raw() => Step { consumed, stage: Stage.failed.raw(), fault: self.state.fault, retry: self.retry, delay: token.has(self.state.flags, Flag.delay.raw()) }

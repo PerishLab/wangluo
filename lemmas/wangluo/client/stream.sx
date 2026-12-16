@@ -1,7 +1,7 @@
 import wangluo.client.{pool, port, rest}
 import wangluo.name.text
 import wangluo.secure.alert
-import wangluo.wire.{code, http, request, sse, token}
+import wangluo.wire.{code, http, request, ring, sse, token}
 
 enum Limit: usize {
     chunk = 4096
@@ -32,8 +32,7 @@ pub struct Frame {
 Frame : Copy {}
 
 struct Meta {
-    start: usize
-    end: usize
+    cursor: ring.Cursor
     status: u16
     flags: u8
     alert: u8
@@ -51,25 +50,10 @@ fn fail(status: u16, error: u8, code: u8) -> Frame {
     Frame { stage: sse.Stage.failed.raw(), status, error, alert: code, done: false, delay: false }
 }
 
-fn clear(meta: &var Meta) {
-    meta.start = 0
-    meta.end = 0
-}
-
-fn shift(data: &var [u8], meta: &var Meta) {
-    early meta.start >= meta.end => clear(meta)
-    early meta.start == 0
-    const left = meta.end - meta.start
-    for index in 0..left {
-        data[index] = data[meta.start + index]
-    }
-    meta.start = 0
-    meta.end = left
-}
-
 fn scan(events: &var sse.Reader, data: &[u8], meta: &var Meta) -> sse.Step {
-    const step = events.feed(&data[meta.start..meta.end])
-    meta.start += step.consumed
+    const span = meta.cursor.head()
+    const step = events.feed(&data[span.start..span.end])
+    early !meta.cursor.consume(step.consumed) => sse.Step { consumed: 0, stage: sse.Stage.failed.raw(), fault: code.Fault.limit.raw(), retry: 0, delay: false }
     step
 }
 
@@ -115,7 +99,7 @@ Stream : Self {
             events: sse.Reader.create(),
             body: List.filled(Limit.body.raw(), zero),
             scratch: List.filled(Limit.chunk.raw(), zero),
-            meta: Meta { start: 0, end: 0, status: 0, flags: 0, alert: alert.Code.none.raw() },
+            meta: Meta { cursor: ring.Cursor.create(Limit.body.raw()), status: 0, flags: 0, alert: alert.Code.none.raw() },
         }
     }
     fn reset(self: &var Self) {
@@ -141,12 +125,14 @@ Stream : Self {
     }
     fn head(self: &var Self, session: &var pool.Pool, wire: &var port.Wire, due: u64) -> Frame {
         for turn in 0..Limit.turns.raw() {
-            const got = session.receive(wire, &var self.scratch[..Limit.chunk.raw()], due)
+            const tail = self.meta.cursor.tail()
+            const span = token.clip(tail.end - tail.start, Limit.chunk.raw(), Limit.chunk.raw().into<u64>())
+            const got = session.receive(wire, &var self.scratch[..span], due)
             early got.error != port.Error.none.raw() => self.drop(got.error, session.alert())
             early got.count == 0 => self.drop(port.Error.closed.raw(), session.alert())
-            const fed = rest.drain(&self.scratch[..got.count], &var self.body[self.meta.end..Limit.body.raw()], &var self.reader)
+            const fed = rest.drain(&self.scratch[..got.count], &var self.body[tail.start..tail.end], &var self.reader)
             early fed.error != port.Error.none.raw() => self.drop(fed.error, session.alert())
-            self.meta.end += fed.count
+            early !self.meta.cursor.produce(fed.count) => self.drop(port.Error.space.raw(), session.alert())
             const phase = (Reader { core: &var self.reader }).stage()
             early phase == code.Stage.body.raw() || phase == code.Stage.done.raw() => self.opened(phase)
         }
@@ -183,13 +169,14 @@ Stream : Self {
         self.drop(port.Error.closed.raw(), session.alert())
     }
     fn fill(self: &var Self, session: &var pool.Pool, wire: &var port.Wire, due: u64) -> u8 {
-        shift(&var self.body[..Limit.body.raw()], &var self.meta)
-        const got = session.receive(wire, &var self.scratch[..Limit.chunk.raw()], due)
+        const tail = self.meta.cursor.tail()
+        const span = token.clip(tail.end - tail.start, Limit.chunk.raw(), Limit.chunk.raw().into<u64>())
+        const got = session.receive(wire, &var self.scratch[..span], due)
         early got.error != port.Error.none.raw() => got.error
         early got.count == 0 => port.Error.closed.raw()
-        const fed = rest.drain(&self.scratch[..got.count], &var self.body[self.meta.end..Limit.body.raw()], &var self.reader)
+        const fed = rest.drain(&self.scratch[..got.count], &var self.body[tail.start..tail.end], &var self.reader)
         early fed.error != port.Error.none.raw() => fed.error
-        self.meta.end += fed.count
+        early !self.meta.cursor.produce(fed.count) => port.Error.space.raw()
         const ready = (Reader { core: &var self.reader }).stage() == code.Stage.done.raw()
         self.meta.flags = port.flag(self.meta.flags, Flag.finished.raw(), ready)
         port.Error.none.raw()

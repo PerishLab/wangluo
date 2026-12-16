@@ -138,17 +138,22 @@ pub fn digest(body: &[u8], output: &var [u8]) -> Option<usize> {
     hex.encode(&raw, output)
 }
 
+pub fn sign(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const state = tag.Short.start(key)
+    state.sign(data)
+}
+
 pub fn derive(secret: &[u8], zone: Zone) -> [u8; 32] {
     let seed = List.filled(prefix.len() + secret.len(), zero)
     alert.copy(&prefix, &var seed[..prefix.len()])
     alert.copy(secret, &var seed[prefix.len()..prefix.len() + secret.len()])
-    let first = tag.short(&seed[..prefix.len() + secret.len()], zone.date)
+    let first = sign(&seed[..prefix.len() + secret.len()], zone.date)
     alert.wipe(&var seed[..prefix.len() + secret.len()])
-    let second = tag.short(&first, zone.region)
+    let second = sign(&first, zone.region)
     alert.wipe(&var first)
-    let third = tag.short(&second, zone.role)
+    let third = sign(&second, zone.role)
     alert.wipe(&var second)
-    const final = tag.short(&third, &tail)
+    const final = sign(&third, &tail)
     alert.wipe(&var third)
     final
 }

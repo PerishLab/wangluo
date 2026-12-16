@@ -1,6 +1,25 @@
 import wangluo.client.{object, port, rest}
 import wangluo.edge.session
 
+pub view Transfer {
+    store: &var object.Store
+    task: object.Task
+    length: u64
+}
+
+Transfer : Self {
+    fn stream(self: Self, wire: &var port.Wire, source: &var object.Source, sink: rest.Sink) -> object.Answer {
+        const length = self.length
+        const task = self.task
+        let target = sink
+        let job = object.Upload { source, length, task, wire }
+        self.store.upload(&var job, &var target)
+    }
+    pub fn upload(self: Self, live: &var session.Session, source: &var object.Source, output: &var [u8]) -> object.Answer {
+        self.stream(&var live.wire, source, rest.Sink { pool: &var live.pool, output })
+    }
+}
+
 pub view Store {
     pub store: &var object.Store
 }
@@ -9,6 +28,9 @@ Store : Self {
     fn drive(self: Self, wire: &var port.Wire, task: object.Task, sink: rest.Sink) -> object.Answer {
         let target = sink
         self.store.run(wire, task, &var target)
+    }
+    pub fn prepare(self: Self, task: object.Task, length: u64) -> Transfer {
+        Transfer { store: self.store, task, length }
     }
     pub fn run(self: Self, live: &var session.Session, task: object.Task, output: &var [u8]) -> object.Answer {
         self.drive(&var live.wire, task, rest.Sink { pool: &var live.pool, output })

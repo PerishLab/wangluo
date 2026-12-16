@@ -1,7 +1,7 @@
 import net
 import wangluo.client.port
 import wangluo.name.text
-import wangluo.wire.token
+import wangluo.wire.{ring, token}
 
 enum Limit: usize {
     chunk = 8192
@@ -169,6 +169,15 @@ Handle : Self {
         }
         port.fail(port.Error.expired.raw())
     }
+    pub async fn dial(self: Self, address: &[u8], due: u64) -> Result<usize, Fault> {
+        net.dial(self.socket, address, due).await
+    }
+    pub async fn receive(self: Self, target: &var [u8], due: u64) -> Result<usize, Fault> {
+        net.recv(self.socket, target, due).await
+    }
+    pub async fn send(self: Self, source: &[u8], due: u64) -> Result<usize, Fault> {
+        net.send(self.socket, source, due).await
+    }
     pub async fn ready(self: Self, due: u64) -> Result<usize, Fault> {
         const armed = net.arm(self.socket, due)?
         early armed != 0 => Result.ok(armed)
@@ -210,6 +219,31 @@ Stream : Self {
             Result.ok(socket) => Result.ok(Stream { socket, family: family(target), state: State.opened.raw() })
             Result.err(fault) => Result.err(map(fault, port.Error.connect.raw()))
         }
+    }
+    pub async fn dial(self: &var Self, target: port.Address, due: u64) -> Result<usize, Fault> {
+        early self.state != State.opened.raw() || self.family != family(target) => Result.err(Fault.denied)
+        let raw: [u8; 18] = [0; 18]
+        const size = encode(target, &var raw)
+        early size == 0 => Result.err(Fault.denied)
+        const done = net.dial(&var self.socket, &raw[..size], due).await
+        const count = done?
+        self.state = State.live.raw()
+        Result.ok(count)
+    }
+    pub async fn receive(self: &var Self, target: &var ring.Ring, due: u64) -> Result<usize, Fault> {
+        early self.state != State.live.raw() => Result.err(Fault.end)
+        early target.writable().len() == 0 => Result.err(Fault.full)
+        const got = net.recv(&var self.socket, target.writable(), due).await
+        const count = got?
+        early !target.produce(count) => Result.err(Fault.full)
+        Result.ok(count)
+    }
+    pub async fn send(self: &var Self, source: &var ring.Ring, due: u64) -> Result<usize, Fault> {
+        early self.state != State.live.raw() => Result.err(Fault.end)
+        const sent = net.send(&var self.socket, source.readable(), due).await
+        const count = sent?
+        early !source.consume(count) => Result.err(Fault.fault)
+        Result.ok(count)
     }
     pub fn close(self: Self) {
         drop(net.close(self.socket))

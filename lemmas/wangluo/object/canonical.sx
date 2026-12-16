@@ -3,6 +3,7 @@ import wangluo.object.{encode, mark, scope}
 import wangluo.secure.alert
 import wangluo.wire.{code, token}
 
+pub const payload: [u8; 34] = [83, 84, 82, 69, 65, 77, 73, 78, 71, 45, 65, 87, 83, 52, 45, 72, 77, 65, 67, 45, 83, 72, 65, 50, 53, 54, 45, 80, 65, 89, 76, 79, 65, 68]
 pub const max: usize = 64
 const arena: usize = 16384
 const zero: u8 = 0
@@ -228,7 +229,7 @@ pub fn build(parts: Parts, output: &var [u8]) -> mark.Outcome {
     early !token.word(parts.method) => mark.Outcome.fail(mark.Fault.scope.raw())
     early parts.resource.len() == 0 || parts.resource[0] != mark.Byte.slash.raw() => mark.Outcome.fail(mark.Fault.scope.raw())
     early parts.headers.len() == 0 || parts.signed.len() == 0 => mark.Outcome.fail(mark.Fault.header.raw())
-    early !encode.lower(parts.digest) => mark.Outcome.fail(mark.Fault.header.raw())
+    early !encode.lower(parts.digest) && !alert.same(parts.digest, &payload) => mark.Outcome.fail(mark.Fault.header.raw())
     let writer = scope.Pack { at: 0 }
     early !writer.emit(parts.method, output) => mark.Outcome.fail(mark.Fault.short.raw())
     early !writer.put(mark.Byte.line.raw(), output) => mark.Outcome.fail(mark.Fault.short.raw())

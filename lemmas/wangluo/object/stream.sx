@@ -1,0 +1,121 @@
+import enigma.tag
+import wangluo.name.text
+import wangluo.object.{canonical, scope, signer}
+import wangluo.secure.alert
+import wangluo.wire.{code, token}
+import wenzi.hex
+
+const digest: usize = 64
+const label: [u8; 17] = [59, 99, 104, 117, 110, 107, 45, 115, 105, 103, 110, 97, 116, 117, 114, 101, 61]
+pub const end: [u8; 2] = [13, 10]
+pub const chunk: usize = 65536
+const empty: [u8; 0] = []
+
+pub struct Chain {
+    key: tag.Short
+    message: [u8; 512]
+    previous: usize
+    done: bool
+}
+
+fn width(length: usize) -> usize {
+    const radix: usize = 16
+    let size: usize = 1
+    let left = length
+    loop {
+        early left < radix => break
+        left = left / radix
+        size += 1
+    }
+    size
+}
+
+pub fn size(length: usize) -> usize {
+    width(length) + label.len() + digest + end.len() + length + end.len()
+}
+
+Chain : Self {
+    pub fn start(proof: &signer.Proof) -> Option<Chain> {
+        const scheme: [u8; 24] = [65, 87, 83, 52, 45, 72, 77, 65, 67, 45, 83, 72, 65, 50, 53, 54, 45, 80, 65, 89, 76, 79, 65, 68]
+        const prefix: usize = 16
+        early !proof.valid() || !alert.same(proof.digest(), &canonical.payload) => Option.none
+        const note = proof.message()
+        early note.len() <= prefix + digest => Option.none
+        let message: [u8; 512] = [0; 512]
+        let pack = scope.Pack { at: 0 }
+        early !pack.emit(&scheme, &var message) => Option.none
+        early !pack.emit(&note[prefix..note.len() - digest], &var message) => Option.none
+        const previous = pack.at
+        early !pack.emit(proof.signature(), &var message) => Option.none
+        early !pack.put(code.Mark.line.raw(), &var message) => Option.none
+        early pack.at + digest + 1 + digest > message.len() => Option.none
+        const count = scope.digest(&empty, &var message[pack.at..pack.at + digest])?
+        message[pack.at + count] = code.Mark.line.raw()
+        let secret = proof.key()
+        const key = tag.Short.start(&secret)
+        alert.wipe(&var secret)
+        Option.some(Chain { key, message, previous, done: false })
+    }
+    pub fn head(self: &var Self, data: &[u8], output: &var [u8]) -> Option<usize> {
+        early self.done || output.len() < width(data.len()) + label.len() + digest + end.len() => Option.none
+        const at = self.previous + digest + 1 + digest + 1
+        const count = scope.digest(data, &var self.message[at..at + digest])?
+        const state = &self.key
+        const sum = state.sign(&self.message[..at + count])
+        const used = token.size(data.len(), output)?
+        let pack = scope.Pack { at: used }
+        early !pack.emit(&label, output) => Option.none
+        const stop = self.previous + digest
+        const written = hex.encode(&sum, &var self.message[self.previous..stop])?
+        early written != digest || !pack.emit(&self.message[self.previous..stop], output) => Option.none
+        early !pack.emit(&end, output) => Option.none
+        self.done = data.len() == 0
+        Option.some(pack.at)
+    }
+    pub fn frame(self: &var Self, data: &[u8], output: &var [u8]) -> Option<usize> {
+        early output.len() < size(data.len()) => Option.none
+        const used = self.head(data, output)?
+        const stop = used + data.len()
+        output[used..stop].copy(data)
+        output[stop..stop + end.len()].copy(&end)
+        Option.some(stop + end.len())
+    }
+}
+
+pub struct Upload {
+    pub chain: Chain
+    pub used: usize
+}
+
+pub fn encoded(length: u64) -> Option<u64> {
+    const limit: u64 = 9223372036854775807
+    early length > limit => Option.none
+    const unit = chunk.into<u64>()
+    const rest = (length % unit).as<usize>()
+    const full = size(chunk)
+    const tail = size(0)
+    const extra = size(rest)
+    const total = length / unit * full.into<u64>() + tail.into<u64>()
+    early rest == 0 => Option.some(total)
+    Option.some(total + extra.into<u64>())
+}
+
+pub fn headers(table: code.Table, length: u64, spans: &var [code.Span]) -> Option<scope.Bank> {
+    const coding: [u8; 16] = [67, 111, 110, 116, 101, 110, 116, 45, 69, 110, 99, 111, 100, 105, 110, 103]
+    const decoded: [u8; 28] = [120, 45, 97, 109, 122, 45, 100, 101, 99, 111, 100, 101, 100, 45, 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]
+    const value: [u8; 11] = [97, 119, 115, 45, 99, 104, 117, 110, 107, 101, 100]
+    early table.spans.len() + 2 > spans.len() => Option.none
+    for index in 0..table.spans.len() {
+        early !scope.valid(index, table) => Option.none
+        const span = table.spans[index]
+        const name = &table.data[span.start..span.end]
+        early text.equal(name, &coding) || text.equal(name, &decoded) => Option.none
+    }
+    let bank = scope.Bank.create()
+    let digits: [u8; 20] = [0; 20]
+    const count = token.number(length, &var digits)?
+    early !bank.copy(table, spans) => Option.none
+    early !bank.add(&coding, &value, spans) => Option.none
+    early !bank.add(&decoded, &digits[..count], spans) => Option.none
+    Option.some(bank)
+}
