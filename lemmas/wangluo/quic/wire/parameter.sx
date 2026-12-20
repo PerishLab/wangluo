@@ -1,0 +1,159 @@
+import wangluo.quic.wire.integer
+import wangluo.secure.alert
+
+pub const room: usize = 32
+pub const width: usize = 8
+pub const cap: u64 = 1152921504606846976
+
+pub struct Route {
+    pub client: [u8; 8]
+    pub server: [u8; 8]
+    pub origin: [u8; 8]
+}
+
+Route : Copy {}
+
+pub struct Limit {
+    pub total: u64
+    pub stream: u64
+    pub count: u64
+    pub gram: u64
+}
+
+Limit : Copy {}
+
+pub struct Transport {
+    pub values: [u64; 33]
+    pub valid: bool
+}
+
+Transport : Copy {}
+
+pub struct Entry {
+    pub tag: u64
+    pub start: usize
+    pub end: usize
+}
+
+Entry : Copy {}
+
+pub fn parse(data: &[u8]) -> Entry {
+    let cursor = integer.Cursor { at: 0 }
+    const tag = cursor.take(data)
+    const size = cursor.take(data)
+    early size > (data.len() - cursor.at).into<u64>() => Entry { tag, start: 0, end: 0 }
+    Entry { tag, start: cursor.at, end: cursor.at + size.as<usize>() }
+}
+
+pub fn write(tag: u64, data: &[u8], output: &var [u8]) -> usize {
+    let cursor = integer.Cursor { at: 0 }
+    early !cursor.put(tag, output) || !cursor.put(data.len().into<u64>(), output) => 0
+    early data.len() > output.len() - cursor.at => 0
+    output[cursor.at..cursor.at + data.len()].copy(data)
+    cursor.at + data.len()
+}
+
+fn number(tag: u64, value: u64, output: &var [u8]) -> usize {
+    let bytes: [u8; 8] = [0; 8]
+    const size = integer.write(value, &var bytes)
+    early size == 0 => 0
+    write(tag, &bytes[..size], output)
+}
+
+Limit : Self {
+    pub fn valid(self: Self) -> bool {
+        early self.total > integer.limit || self.stream > 16384 => false
+        self.count <= 8 && self.gram <= 1100
+    }
+    pub fn encode(self: Self, path: Route, server: bool, output: &var [u8]) -> usize {
+        early !self.valid() => 0
+        let at = source(path, server, output)
+        early at == 0 => 0
+        const tags: [u64; 8] = [3, 4, 5, 6, 7, 8, 9, 32]
+        const values: [u64; 8] = [1200, self.total, self.stream, self.stream, self.stream, self.count, self.count, self.gram]
+        for index in 0..tags.len() {
+            const size = number(tags[index], values[index], &var output[at..])
+            early size == 0 => 0
+            at += size
+        }
+        at
+    }
+}
+
+fn source(path: Route, server: bool, output: &var [u8]) -> usize {
+    early !server => write(15, &path.client, output)
+    const first = write(0, &path.origin, output)
+    early first == 0 => 0
+    const last = write(15, &path.server, &var output[first..])
+    early last == 0 => 0
+    first + last
+}
+
+fn unique(seen: &[u64], tag: u64) -> bool {
+    for index in 0..seen.len() {
+        early seen[index] == tag => false
+    }
+    true
+}
+
+fn numeric(tag: u64) -> bool {
+    early tag == 1 || tag == 14 || tag == 32 => true
+    tag >= 3 && tag <= 11
+}
+
+fn fixed(tag: u64, data: &[u8], path: Route, server: bool) -> bool {
+    early tag == 0 => server && alert.same(data, &path.origin)
+    early tag == 2 => server && data.len() == 16
+    const reserved = tag == 13 || tag == 16
+    early reserved => false
+    early tag == 12 => data.len() == 0
+    early tag != 15 => true
+    early server => alert.same(data, &path.server)
+    alert.same(data, &path.client)
+}
+
+Transport : Self {
+    pub fn install(self: &var Self, peer: &Transport) {
+        *self = *peer
+    }
+    pub fn empty() -> Transport {
+        const values: [u64; 33] = [0, 0, 0, 65527, 0, 0, 0, 0, 0, 0, 3, 25, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        Transport { values, valid: false }
+    }
+    fn set(self: &var Self, tag: u64, body: &[u8]) -> bool {
+        let cursor = integer.Cursor { at: 0 }
+        const value = cursor.take(body)
+        early cursor.at != body.len() || value == integer.invalid => false
+        self.values[tag.as<usize>()] = value
+        true
+    }
+    pub fn get(self: &Self, tag: usize) -> u64 {
+        early tag > room => 0
+        self.values[tag]
+    }
+    fn legal(self: &Self) -> bool {
+        early self.get(3) < 1200 || self.get(8) > cap || self.get(9) > cap => false
+        self.get(10) <= 20 && self.get(11) < 16384 && self.get(14) >= 2
+    }
+    pub fn decode(data: &[u8], path: Route, server: bool) -> Transport {
+        let peer = Transport.empty()
+        let seen: [u64; 64] = [0; 64]
+        let at: usize = 0
+        let count: usize = 0
+        loop {
+            early at >= data.len() => break
+            const item = parse(&data[at..])
+            early item.end == 0 || count == seen.len() => peer
+            early !unique(&seen[..count], item.tag) => peer
+            seen[count] = item.tag
+            count += 1
+            const body = &data[at + item.start..at + item.end]
+            at += item.end
+            early numeric(item.tag) && !peer.set(item.tag, body) => peer
+            early !fixed(item.tag, body, path, server) => peer
+        }
+        early unique(&seen[..count], 15) || (server && unique(&seen[..count], 0)) => peer
+        peer.valid = peer.legal()
+        peer
+    }
+}

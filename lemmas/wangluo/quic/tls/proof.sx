@@ -1,0 +1,120 @@
+import enigma.curve.edwards
+import enigma.hash
+import wangluo.quic.tls.initial
+import wangluo.secure.{alert, hkdf, message, state}
+import wangluo.trust.{chain, der}
+
+const base: usize = 512
+const pad: usize = 64
+const zero: u8 = 0
+const room: usize = 32768
+
+pub struct Record {
+    pub bytes: List<u8>
+    pub used: usize
+}
+
+pub struct Span {
+    pub start: usize
+    pub end: usize
+}
+
+Span : Copy {}
+
+pub fn span(data: &[u8], start: usize, form: u8) -> Span {
+    const empty = Span { start, end: 0 }
+    early start + 4 > data.len() || data[start] != form => empty
+    const end = start + 4 + alert.triple(data, start + 1)
+    early end > data.len() => empty
+    Span { start: start + 4, end }
+}
+
+fn certificate(body: &[u8], profile: &initial.Profile, now: u64, peer: &var message.Peer) -> bool {
+    const empty = der.Span { start: 0, end: 0 }
+    let spans: [der.Span; 16] = [empty; 16]
+    const list = message.certificates(body, &var spans)
+    early !list.valid || profile.size == 0 => false
+    const leaf = &body[spans[0].start..spans[0].end]
+    const anchor: [der.Span; 1] = [der.Span { start: 0, end: profile.size }]
+    const roots = chain.Bundle { data: &profile.bytes[base..base + profile.size], spans: &anchor }
+    const extra = chain.Bundle { data: body, spans: &spans[1..list.count] }
+    const request = chain.Request { leaf, extra, roots, host: &profile.bytes[96..96 + profile.host] }
+    early state.verdict(request.check(now / 1000)) != alert.Code.none.raw() => false
+    state.mount(leaf, peer)
+}
+
+fn sign(key: &[u8], digest: &[u8], output: &var [u8]) {
+    const text: [u8; 34] = [84, 76, 83, 32, 49, 46, 51, 44, 32, 115, 101, 114, 118, 101, 114, 32, 67, 101, 114, 116, 105, 102, 105, 99, 97, 116, 101, 86, 101, 114, 105, 102, 121, 0]
+    let data: [u8; 130] = [32; 130]
+    data[pad..pad + text.len()].copy(&text)
+    data[pad + text.len()..].copy(digest)
+    let secret: [u8; 32] = [0; 32]
+    secret.copy(key)
+    let code: [u8; 64] = [0; 64]
+    edwards.sign(&secret, &data, &var code)
+    alert.wipe(&var secret)
+    initial.stamp(alert.Form.verify.raw(), 72, output)
+    alert.store(alert.Scheme.edwards.raw(), output, 4)
+    alert.store(64, output, 6)
+    output[8..72].copy(&code)
+}
+
+Record : Self {
+    pub fn create() -> Record {
+        Record { bytes: List.filled(room, zero), used: 0 }
+    }
+    pub fn digest(self: &Self) -> [u8; 32] {
+        hash.digest(&self.bytes[..self.used])
+    }
+    pub fn add(self: &var Self, data: &[u8]) -> bool {
+        early data.len() > room - self.used => false
+        self.bytes[self.used..self.used + data.len()].copy(data)
+        self.used += data.len()
+        true
+    }
+    pub fn issue(self: &var Self, profile: &initial.Profile) -> bool {
+        const at = self.used
+        const end = at + 13 + profile.size
+        early end + 72 > room => false
+        initial.stamp(alert.Form.certificate.raw(), end - at, &var self.bytes[at..end])
+        self.bytes[at + 4] = 0
+        alert.write(profile.size + 5, &var self.bytes[at..end], 5)
+        alert.write(profile.size, &var self.bytes[at..end], 8)
+        self.bytes[at + 11..end - 2].copy(&profile.bytes[base..base + profile.size])
+        alert.store(0, &var self.bytes[at..end], end - at - 2)
+        self.used = end
+        const digest = self.digest()
+        sign(&profile.bytes[64..96], &digest, &var self.bytes[end..end + 72])
+        self.used += 72
+        true
+    }
+    pub fn verify(self: &var Self, data: &[u8], profile: &initial.Profile, now: u64) -> usize {
+        const first = span(data, 0, alert.Form.certificate.raw())
+        early first.end == 0 => 0
+        const second = span(data, first.end, alert.Form.verify.raw())
+        early second.end == 0 => 0
+        let peer = message.Peer.idle(0)
+        early !certificate(&data[first.start..first.end], profile, now, &var peer) => 0
+        early !self.add(&data[..first.end]) => 0
+        const digest = self.digest()
+        const code = state.check(&data[second.start..second.end], &digest, &peer)
+        peer.wipe()
+        early code != alert.Code.none.raw() || !self.add(&data[first.end..second.end]) => 0
+        second.end
+    }
+    pub fn finish(self: &var Self, secret: &[u8]) -> bool {
+        const digest = self.digest()
+        const code = hkdf.Seed.from(secret).verify(&digest)
+        const size = message.write(alert.Form.done.raw(), &code, &var self.bytes[self.used..room])
+        self.used += size
+        size == 36
+    }
+    pub fn accept(self: &var Self, data: &[u8], secret: &[u8]) -> bool {
+        const part = span(data, 0, alert.Form.done.raw())
+        early part.end == 0 || part.end != data.len() => false
+        const digest = self.digest()
+        const code = hkdf.Seed.from(secret).verify(&digest)
+        early message.done(&data[part.start..], &code) != alert.Code.none.raw() => false
+        self.add(data)
+    }
+}

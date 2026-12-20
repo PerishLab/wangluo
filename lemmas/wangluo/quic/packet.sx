@@ -1,0 +1,183 @@
+import wangluo.quic.loss
+import wangluo.quic.tls.{flight, hand, initial}
+import wangluo.quic.wire.{crypto, frame, header, integer, parameter}
+import wangluo.secure.alert
+
+const none: [u8; 0] = []
+const width: usize = 4
+const limit: usize = 1200
+
+pub struct Link {
+    pub core: hand.Engine
+    pub queue: loss.Queue
+    buffer: flight.Buffer
+    pub confirmed: bool
+    budget: u64
+    issued: u64
+}
+
+pub struct Packet {
+    pub level: usize
+    pub number: u64
+    pub start: usize
+    pub end: usize
+    pub size: usize
+}
+
+Packet : Copy {}
+
+struct Plan {
+    path: parameter.Route
+    server: bool
+    level: usize
+    number: u64
+    size: usize
+}
+
+fn kind(level: usize) -> u8 {
+    early level == 0 => header.Kind.initial.raw()
+    early level == 1 => header.Kind.hand.raw()
+    header.Kind.live.raw()
+}
+
+fn level(kind: u8) -> usize {
+    early kind == header.Kind.initial.raw() => 0
+    early kind == header.Kind.hand.raw() => 1
+    early kind == header.Kind.live.raw() => 2
+    3
+}
+
+fn prefix(plan: Plan, output: &var [u8]) -> usize {
+    const number = header.Number { kind: kind(plan.level), value: plan.number, width, length: plan.size + header.tag }
+    early plan.server => header.write(header.Route { target: &plan.path.client, source: &plan.path.server, token: &none }, number, output)
+    early plan.level == 0 => header.write(header.Route { target: &plan.path.origin, source: &plan.path.client, token: &none }, number, output)
+    header.write(header.Route { target: &plan.path.server, source: &plan.path.client, token: &none }, number, output)
+}
+
+fn payload(size: usize, level: usize) -> usize {
+    early level == 0 => limit - 30 - header.tag
+    size
+}
+
+fn target(server: bool, path: parameter.Route, data: &[u8], head: header.Head) -> bool {
+    early head.target != parameter.width => false
+    early head.kind == header.Kind.live.raw() => short(server, path, &data[1..9])
+    early head.source != parameter.width => false
+    const destination = &data[6..14]
+    const source = &data[15..23]
+    early !server => alert.same(destination, &path.client) && alert.same(source, &path.server)
+    early !alert.same(source, &path.client) => false
+    early head.kind == header.Kind.initial.raw() => alert.same(destination, &path.origin)
+    alert.same(destination, &path.server)
+}
+
+fn short(server: bool, path: parameter.Route, data: &[u8]) -> bool {
+    early server => alert.same(data, &path.server)
+    alert.same(data, &path.client)
+}
+
+fn reserved(first: u8, level: usize) -> bool {
+    early level == 2 => (first & 28) != 0
+    (first & 12) != 0
+}
+
+Link : Self {
+    pub fn create(plan: initial.Plan, server: bool) -> Link {
+        Link { core: hand.Engine.create(plan, server), queue: loss.Queue.create(), buffer: flight.Buffer.create(), confirmed: false, budget: 0, issued: 0 }
+    }
+    pub fn begin(self: &var Self) -> bool {
+        self.core.begin(&var self.queue)
+    }
+    pub fn accept(self: &var Self, item: frame.Frame, data: &[u8], now: u64) -> bool {
+        early !self.buffer.add(item.number, data) => false
+        const size = self.buffer.ready(self.core.state.server)
+        early size == 0 => true
+        early size != self.buffer.used => false
+        early !self.core.feed(&self.buffer.data[..size], now, &var self.queue) => false
+        self.buffer.advance()
+        early self.core.state.stage != 2 => true
+        self.confirmed = self.core.state.server
+        self.retire()
+        true
+    }
+    fn floor(self: &Self) -> usize {
+        early self.confirmed => 2
+        early self.core.state.stage == 2 => 1
+        0
+    }
+    fn retire(self: &var Self) {
+        const floor = self.floor()
+        self.queue.discard(floor)
+        early !self.confirmed
+        self.core.retire()
+    }
+    fn seal(self: &var Self, level: usize, data: &[u8], output: &var [u8]) -> usize {
+        const number = self.queue.book.issue(level)
+        const server = self.core.state.server
+        const size = payload(data.len(), level)
+        const plan = Plan { path: self.core.profile.path, server, level, number, size }
+        const start = prefix(plan, output)
+        const total = start + size + header.tag
+        early start == 0 || total > output.len() || size < data.len() => 0
+        output[start..start + data.len()].copy(data)
+        alert.wipe(&var output[start + data.len()..start + size])
+        const key = self.core.key(level, server)
+        early !crypto.seal(key, number, start, &var output[..total]) => 0
+        self.issued += total.into<u64>()
+        total
+    }
+    pub fn poll(self: &var Self, now: u64, output: &var [u8]) -> usize {
+        early output.len() < limit => 0
+        const restricted = self.core.state.server && !self.confirmed
+        early restricted && self.issued + limit.into<u64>() > self.budget => 0
+        let data: [u8; 1100] = [0; 1100]
+        for space in self.floor()..3 {
+            const size = self.queue.book.receipt(space, &var data)
+            early size > 0 => self.seal(space, &data[..size], output)
+        }
+        const index = self.queue.select()
+        early index == loss.count => 0
+        const item = self.queue.fetch(index, &var data)
+        const number = self.queue.book.get(item.level).sent
+        const size = self.seal(item.level, &data[..item.length], output)
+        early size == 0 => 0
+        self.queue.sent(index, loss.Ticket { number, size, time: now, ..item })
+        size
+    }
+    pub fn open(self: &var Self, wire: &var [u8]) -> Packet {
+        const bad = Packet { level: 3, number: integer.invalid, start: 0, end: 0, size: 0 }
+        const head = header.parse(wire, parameter.width)
+        const space = level(head.kind)
+        early head.end == 0 || space > self.core.state.stage || space < self.floor() => bad
+        const server = self.core.state.server
+        early server && space == 0 && wire.len() < limit => bad
+        early !target(server, self.core.profile.path, wire, head) => bad
+        const key = self.core.key(space, !server)
+        const expected = self.queue.book.get(space).received
+        const plain = crypto.open(key, expected, head.offset, &var wire[..head.end])
+        early plain.start == 0 || reserved(wire[0], space) => bad
+        self.budget += head.end.into<u64>() * 3
+        Packet { level: space, number: plain.number, start: plain.start, end: plain.stop, size: head.end }
+    }
+    pub fn push(self: &var Self, item: frame.Frame, body: &[u8], repeat: bool) -> bool {
+        let data: [u8; 1100] = [0; 1100]
+        const size = item.write(body, &var data)
+        size > 0 && self.queue.push(2, &data[..size], repeat)
+    }
+    pub fn close(self: &var Self, code: u64, output: &var [u8]) -> usize {
+        early output.len() < limit => 0
+        let data: [u8; 10] = [0; 10]
+        const size = frame.make(frame.Kind.reason.raw(), code, 0, 0).write(&none, &var data)
+        early size == 0 => 0
+        self.seal(2, &data[..size], output)
+    }
+    pub fn done(self: &var Self) -> bool {
+        early self.core.state.server => false
+        self.confirmed = true
+        self.retire()
+        true
+    }
+    pub fn drop(self: &var Self) {
+        self.core.wipe()
+    }
+}

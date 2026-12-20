@@ -1,0 +1,73 @@
+import wangluo.quic.{loss, stream}
+import wangluo.quic.wire.frame
+import wangluo.secure.alert
+
+const zero: u8 = 0
+const room: usize = 24576
+
+pub struct Buffer {
+    pub data: List<u8>
+    marks: List<u8>
+    pub used: usize
+    pub phase: usize
+}
+
+pub fn send(data: &[u8], level: usize, queue: &var loss.Queue) -> bool {
+    let at: usize = 0
+    let bytes: [u8; 1100] = [0; 1100]
+    loop {
+        early at >= data.len() => break at > 0
+        const end = limit(at, data.len())
+        const item = frame.make(frame.Kind.crypto.raw(), at.into<u64>(), 0, 0)
+        const size = item.write(&data[at..end], &var bytes)
+        early size == 0 || !queue.push(level, &bytes[..size], true) => break false
+        at = end
+    }
+}
+
+fn limit(at: usize, size: usize) -> usize {
+    early size - at > stream.chunk => at + stream.chunk
+    size
+}
+
+Buffer : Self {
+    pub fn create() -> Buffer {
+        Buffer { data: List.filled(room, zero), marks: List.filled(room, zero), used: 0, phase: 0 }
+    }
+    pub fn add(self: &var Self, offset: u64, data: &[u8]) -> bool {
+        early offset > room.into<u64>() || data.len() > room - offset.as<usize>() => false
+        for index in 0..data.len() {
+            const at = index + offset.as<usize>()
+            early self.marks[at] != 0 && self.data[at] != data[index] => false
+            self.marks[at] = 1
+            self.data[at] = data[index]
+        }
+        loop {
+            early self.used == room || self.marks[self.used] == 0 => break
+            self.used += 1
+        }
+        true
+    }
+    pub fn ready(self: &Self, server: bool) -> usize {
+        const count = messages(self.phase, server)
+        let at: usize = 0
+        for index in 0..count {
+            early at + 4 > self.used => 0
+            const size = alert.triple(&self.data[..self.used], at + 1)
+            early size > room - at - 4 => room + 1
+            at += size + 4
+        }
+        early at > self.used => 0
+        at
+    }
+    pub fn advance(self: &var Self) {
+        alert.wipe(&var self.marks[..room])
+        self.used = 0
+        self.phase += 1
+    }
+}
+
+fn messages(phase: usize, server: bool) -> usize {
+    early phase == 0 || server => 1
+    4
+}
