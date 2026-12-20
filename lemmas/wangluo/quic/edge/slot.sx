@@ -1,0 +1,212 @@
+import wangluo.quic.edge.wire
+import wangluo.quic.{session, stream}
+import wangluo.quic.tls.initial
+import wangluo.quic.wire.{integer, parameter}
+import wangluo.secure.{alert, offer}
+
+const zero: u8 = 0
+const none: [u8; 0] = []
+const single: [u8; 1] = [0]
+const room: usize = 16384
+const base: usize = 360
+
+pub enum State: u8 {
+    empty = 0
+    hand = 1
+    ready = 2
+    live = 3
+    closed = 4
+}
+
+State : Copy {}
+
+pub struct Slot {
+    session: List<session.Session>
+    peer: wire.Peer
+    route: parameter.Route
+    state: u8
+}
+
+pub struct Profile {
+    bytes: List<u8>
+    host: usize
+    alpn: usize
+    size: usize
+    limit: parameter.Limit
+    suite: u16
+}
+
+view Peek {
+    item: &session.Session
+}
+
+view Lease {
+    item: &var session.Session
+}
+
+fn idle() -> session.Session {
+    const input = offer.Input { host: &none, alpn: &none, secret: &none, nonce: &none, session: &none, token: &none }
+    const route = parameter.Route { client: [0; 8], server: [0; 8], origin: [0; 8] }
+    const plan = initial.Plan { input, certificate: &none, key: &none, path: route, limit: wire.limits(wire.Cap.gram.raw()), suite: wire.suite }
+    session.Session.create(plan, true)
+}
+
+fn blank() -> List<session.Session> {
+    none.map((byte) {
+        byte
+        idle()
+    })
+}
+
+Slot : Self {
+    pub fn spare() -> Slot {
+        const route = parameter.Route { client: [0; 8], server: [0; 8], origin: [0; 8] }
+        Slot { session: blank(), peer: wire.Peer { bytes: [0; 18], width: 0 }, route, state: State.empty.raw() }
+    }
+    pub fn state(self: &Self) -> u8 {
+        self.state
+    }
+    pub fn empty(self: &Self) -> bool {
+        self.state == State.empty.raw() || self.session.len() == 0
+    }
+    pub fn ready(self: &Self) -> bool {
+        self.session.len() > 0 && (self.state == State.ready.raw() || self.state == State.live.raw())
+    }
+    pub fn waiting(self: &Self) -> bool {
+        self.session.len() > 0 && self.state == State.ready.raw()
+    }
+    pub fn live(self: &Self) -> bool {
+        self.session.len() > 0 && self.state == State.live.raw()
+    }
+    pub fn stopped(self: &Self) -> bool {
+        self.state == State.closed.raw()
+    }
+    pub fn confirmed(self: &Self) -> bool {
+        !self.empty() && (Peek { item: &self.session[0] }).item.confirmed()
+    }
+    pub fn peer(self: &Self) -> wire.Peer {
+        self.peer
+    }
+    pub fn active(self: &Self, number: u64) -> bool {
+        self.ready() && (Peek { item: &self.session[0] }).item.active(number)
+    }
+    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+        early !self.ready() => 0
+        (Peek { item: &self.session[0] }).item.protocol(output)
+    }
+    pub fn install(self: &var Self, item: List<session.Session>, peer: wire.Peer, route: parameter.Route) {
+        *self = Slot { session: item, peer, route, state: State.hand.raw() }
+    }
+    pub fn release(self: &var Self) {
+        *self = Slot.spare()
+    }
+    fn end(self: &var Self) {
+        early self.state == State.hand.raw() => self.release()
+        self.state = State.closed.raw()
+    }
+    fn sync(self: &var Self) {
+        early self.empty()
+        early (Peek { item: &self.session[0] }).item.stopped() => self.end()
+        early self.state != State.hand.raw() || !(Peek { item: &self.session[0] }).item.ready()
+        self.state = State.ready.raw()
+    }
+    fn finish(self: &var Self, accepted: bool) -> bool {
+        self.sync()
+        accepted
+    }
+    pub fn matches(self: &Self, probe: wire.Probe) -> bool {
+        early self.empty() || self.stopped() || !probe.valid => false
+        early probe.initial => alert.same(&probe.target, &self.route.origin) && alert.same(&probe.source, &self.route.client)
+        alert.same(&probe.target, &self.route.server)
+    }
+    pub fn feed(self: &var Self, data: &var [u8], peer: wire.Peer, now: u64) -> bool {
+        early self.empty() || self.stopped() => false
+        early !(Lease { item: &var self.session[0] }).item.feed(data, now) => self.finish(false)
+        self.peer.bytes.copy(&peer.bytes)
+        self.peer.width = peer.width
+        self.finish(true)
+    }
+    pub fn expire(self: &var Self, now: u64) {
+        early self.empty() || self.stopped()
+        (Lease { item: &var self.session[0] }).item.expire(now)
+        self.sync()
+    }
+    pub fn deadline(self: &Self) -> u64 {
+        early self.empty() || self.stopped() => integer.invalid
+        (Peek { item: &self.session[0] }).item.deadline()
+    }
+    pub fn poll(self: &var Self, now: u64, output: &var [u8]) -> usize {
+        early self.empty() || self.stopped() => 0
+        const size = (Lease { item: &var self.session[0] }).item.poll(now, output)
+        self.sync()
+        size
+    }
+    pub fn claim(self: &var Self) -> bool {
+        early self.state != State.ready.raw() => false
+        self.state = State.live.raw()
+        true
+    }
+    pub fn open(self: &var Self, single: bool) -> u64 {
+        early !self.ready() => integer.invalid
+        (Lease { item: &var self.session[0] }).item.open(single)
+    }
+    pub fn write(self: &var Self, number: u64, data: &[u8], done: bool) -> Option<usize> {
+        early !self.ready() => Option.none
+        (Lease { item: &var self.session[0] }).item.write(number, data, done)
+    }
+    pub fn read(self: &var Self, number: u64, output: &var [u8]) -> stream.Read {
+        early !self.ready() => stream.Read { size: 0, done: false, reset: false }
+        (Lease { item: &var self.session[0] }).item.read(number, output)
+    }
+    pub fn send(self: &var Self, data: &[u8]) -> bool {
+        early !self.ready() => false
+        (Lease { item: &var self.session[0] }).item.send(data)
+    }
+    pub fn receive(self: &var Self, output: &var [u8]) -> Option<usize> {
+        early !self.ready() => Option.none
+        (Lease { item: &var self.session[0] }).item.receive(output)
+    }
+    pub fn close(self: &var Self, code: u64) -> bool {
+        early !self.ready() => false
+        (Lease { item: &var self.session[0] }).item.close(code)
+    }
+}
+
+Profile : Self {
+    pub fn create(identity: wire.Identity) -> Option<Profile> {
+        early identity.host.len() == 0 || identity.host.len() > 255 => Option.none
+        early identity.alpn.len() == 0 || identity.alpn.len() > wire.Limit.label.raw() => Option.none
+        early identity.certificate.len() == 0 || identity.certificate.len() > room => Option.none
+        early identity.key.len() != 32 || !identity.limit.valid() || !alert.supported(identity.suite) => Option.none
+        let bytes = List.filled(base + identity.certificate.len(), zero)
+        bytes[..32].copy(identity.key)
+        bytes[32..32 + identity.host.len()].copy(identity.host)
+        const alpn = wire.protocol(identity.alpn, &var bytes[288..353])
+        early alpn == 0 => Option.none
+        bytes[base..base + identity.certificate.len()].copy(identity.certificate)
+        Option.some(Profile { bytes, host: identity.host.len(), alpn, size: identity.certificate.len(), limit: identity.limit, suite: identity.suite })
+    }
+    pub fn spawn(self: &Self, probe: wire.Probe, peer: wire.Peer, target: &var Slot) -> Result<bool, Fault> {
+        early !probe.valid || !probe.initial || !target.empty() => Result.ok(false)
+        let secret: [u8; 32] = [0; 32]
+        let nonce: [u8; 32] = [0; 32]
+        let server: [u8; 8] = [0; 8]
+        wire.fill(&var secret)?
+        wire.fill(&var nonce)?
+        wire.fill(&var server)?
+        server[0] = server[0] | 1
+        const host = &self.bytes[32..32 + self.host]
+        const alpn = &self.bytes[288..288 + self.alpn]
+        const input = offer.Input { host, alpn, secret: &secret, nonce: &nonce, session: &none, token: &none }
+        const route = parameter.Route { client: probe.source, server, origin: probe.target }
+        const certificate = &self.bytes[base..base + self.size]
+        const plan = initial.Plan { input, certificate, key: &self.bytes[..32], path: route, limit: self.limit, suite: self.suite }
+        const live = single.map((byte) {
+            byte
+            session.Session.create(plan, true)
+        })
+        early (Peek { item: &live[0] }).item.stopped() => Result.ok(false)
+        target.install(live, peer, route)
+        Result.ok(true)
+    }
+}

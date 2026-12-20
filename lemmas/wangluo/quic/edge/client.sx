@@ -1,0 +1,210 @@
+import wangluo.client.port
+import wangluo.quic.edge.wire
+import wangluo.quic.{session, stream}
+import wangluo.quic.tls.initial
+import wangluo.quic.wire.{integer, parameter}
+import wangluo.secure.offer
+
+const zero: u8 = 0
+const none: [u8; 0] = []
+const single: [u8; 1] = [0]
+const ceiling: u64 = 18446744073709551615
+
+pub struct Client {
+    socket: wire.Socket
+    clock: wire.Clock
+    session: List<session.Session>
+    remote: wire.Peer
+    scratch: List<u8>
+}
+
+view Peek {
+    item: &session.Session
+}
+
+view Lease {
+    item: &var session.Session
+}
+
+fn build(target: wire.Target) -> Result<List<session.Session>, Fault> {
+    let secret: [u8; 32] = [0; 32]
+    let nonce: [u8; 32] = [0; 32]
+    let client: [u8; 8] = [0; 8]
+    let origin: [u8; 8] = [0; 8]
+    wire.fill(&var secret)?
+    wire.fill(&var nonce)?
+    wire.fill(&var client)?
+    wire.fill(&var origin)?
+    let alpn: [u8; 65] = [0; 65]
+    const length = wire.protocol(target.alpn, &var alpn)
+    early length == 0 => Result.err(Fault.denied)
+    const input = offer.Input { host: target.host, alpn: &alpn[..length], secret: &secret, nonce: &nonce, session: &none, token: &none }
+    const path = parameter.Route { client, server: [0; 8], origin }
+    const plan = initial.Plan { input, certificate: target.roots, key: &none, path, limit: target.limit, suite: target.suite }
+    const live = single.map((byte) {
+        byte
+        session.Session.create(plan, false)
+    })
+    early (Peek { item: &live[0] }).item.stopped() => Result.err(Fault.denied)
+    Result.ok(live)
+}
+
+Client : Self {
+    pub fn dial(remote: port.Address, target: wire.Target) -> Result<Client, Fault> {
+        const peer = switch wire.Peer.from(remote) {
+            Option.some(value) => value
+            Option.none => wire.Peer { bytes: [0; 18], width: 0 }
+        }
+        early !peer.valid() => Result.err(Fault.denied)
+        const clock = wire.Clock.open()?
+        const live = build(target)?
+        let socket = wire.Socket.open(remote.host.family)?
+        let client = Client { socket, clock, session: live, remote: peer, scratch: List.filled(wire.Limit.frame.raw() * 2, zero) }
+        client.flush()?
+        Result.ok(client)
+    }
+    pub fn local(self: &Self) -> port.Address {
+        self.socket.local()
+    }
+    pub fn remote(self: &Self) -> wire.Peer {
+        self.remote
+    }
+    pub fn ready(self: &Self) -> bool {
+        (Peek { item: &self.session[0] }).item.ready()
+    }
+    pub fn confirmed(self: &Self) -> bool {
+        (Peek { item: &self.session[0] }).item.confirmed()
+    }
+    pub fn stopped(self: &Self) -> bool {
+        (Peek { item: &self.session[0] }).item.stopped()
+    }
+    pub fn active(self: &Self, number: u64) -> bool {
+        (Peek { item: &self.session[0] }).item.active(number)
+    }
+    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+        (Peek { item: &self.session[0] }).item.protocol(output)
+    }
+    pub fn deadline(self: &Self) -> Result<u64, Fault> {
+        const due = (Peek { item: &self.session[0] }).item.deadline()
+        early due == integer.invalid => Result.ok(0)
+        self.clock.due(due, ceiling)
+    }
+    pub fn flush(self: &var Self) -> Result<usize, Fault> {
+        early (Peek { item: &self.session[0] }).item.stopped() => Result.ok(0)
+        const now = self.clock.now()?
+        const span = wire.Limit.frame.raw()
+        let count: usize = 0
+        for turn in 0..wire.Limit.burst.raw() {
+            const size = (Lease { item: &var self.session[0] }).item.poll(now, &var self.scratch[..span])
+            early size == 0 => break
+            const sent = self.socket.push(&self.remote, &self.scratch[..size], 0)?
+            early sent == 0 => break
+            count += 1
+        }
+        Result.ok(count)
+    }
+    pub async fn deliver(self: &var Self, due: u64) -> Result<usize, Fault> {
+        early (Peek { item: &self.session[0] }).item.stopped() => Result.ok(0)
+        const now = self.clock.now()?
+        const span = wire.Limit.frame.raw()
+        let count: usize = 0
+        for turn in 0..wire.Limit.burst.raw() {
+            const size = (Lease { item: &var self.session[0] }).item.poll(now, &var self.scratch[..span])
+            early size == 0 => break
+            const sent = self.socket.deliver(&self.remote, &self.scratch[..size], due).await?
+            early sent == 0 => break
+            count += 1
+        }
+        Result.ok(count)
+    }
+    fn ingest(self: &var Self, size: usize, now: u64) -> usize {
+        const span = wire.Limit.frame.raw()
+        early (Lease { item: &var self.session[0] }).item.feed(&var self.scratch[span..span + size], now) => 1
+        0
+    }
+    fn drain(self: &var Self) -> Result<usize, Fault> {
+        const span = wire.Limit.frame.raw()
+        let from = wire.Peer { bytes: [0; 18], width: 0 }
+        let count: usize = 0
+        for turn in 0..wire.Limit.burst.raw() {
+            early (Peek { item: &self.session[0] }).item.stopped() => break
+            const size = self.socket.pull(&var from, &var self.scratch[span..span * 2], 0)?
+            early size == 0 => break
+            early !from.same(&self.remote) => continue
+            const now = self.clock.now()?
+            count += self.ingest(size, now)
+        }
+        Result.ok(count)
+    }
+    fn absorb(self: &var Self, got: usize, from: wire.Peer) -> Result<usize, Fault> {
+        early got == 0 || !from.same(&self.remote) => Result.ok(0)
+        const first = self.ingest(got, self.clock.now()?)
+        const more = self.drain()?
+        Result.ok(first + more)
+    }
+    pub fn drive(self: &var Self, due: u64) -> Result<usize, Fault> {
+        early (Peek { item: &self.session[0] }).item.stopped() => Result.ok(0)
+        (Lease { item: &var self.session[0] }).item.expire(self.clock.now()?)
+        self.flush()?
+        const wait = self.clock.due((Peek { item: &self.session[0] }).item.deadline(), due)?
+        const span = wire.Limit.frame.raw()
+        let from = wire.Peer { bytes: [0; 18], width: 0 }
+        const got = self.socket.pull(&var from, &var self.scratch[span..span * 2], wait)?
+        const count = self.absorb(got, from)?
+        (Lease { item: &var self.session[0] }).item.expire(self.clock.now()?)
+        self.flush()?
+        Result.ok(count)
+    }
+    pub async fn step(self: &var Self, due: u64) -> Result<usize, Fault> {
+        early (Peek { item: &self.session[0] }).item.stopped() => Result.ok(0)
+        (Lease { item: &var self.session[0] }).item.expire(self.clock.now()?)
+        self.deliver(due).await?
+        const wait = self.clock.due((Peek { item: &self.session[0] }).item.deadline(), due)?
+        const span = wire.Limit.frame.raw()
+        let from = wire.Peer { bytes: [0; 18], width: 0 }
+        const got = self.socket.collect(&var from, &var self.scratch[span..span * 2], wait).await?
+        const count = self.absorb(got, from)?
+        (Lease { item: &var self.session[0] }).item.expire(self.clock.now()?)
+        self.deliver(due).await?
+        Result.ok(count)
+    }
+    pub fn connect(self: &var Self, due: u64) -> Result<bool, Fault> {
+        loop {
+            early self.ready() => break Result.ok(true)
+            early self.stopped() => break Result.ok(false)
+            early due > 0 && wire.Clock.steady()? >= due => break Result.err(Fault.expired)
+            self.drive(due)?
+        }
+    }
+    pub async fn establish(self: &var Self, due: u64) -> Result<bool, Fault> {
+        loop {
+            early self.ready() => break Result.ok(true)
+            early self.stopped() => break Result.ok(false)
+            early due > 0 && wire.Clock.steady()? >= due => break Result.err(Fault.expired)
+            self.step(due).await?
+        }
+    }
+    pub fn open(self: &var Self, single: bool) -> u64 {
+        (Lease { item: &var self.session[0] }).item.open(single)
+    }
+    pub fn write(self: &var Self, number: u64, data: &[u8], done: bool) -> Option<usize> {
+        (Lease { item: &var self.session[0] }).item.write(number, data, done)
+    }
+    pub fn read(self: &var Self, number: u64, output: &var [u8]) -> stream.Read {
+        (Lease { item: &var self.session[0] }).item.read(number, output)
+    }
+    pub fn send(self: &var Self, data: &[u8]) -> bool {
+        (Lease { item: &var self.session[0] }).item.send(data)
+    }
+    pub fn receive(self: &var Self, output: &var [u8]) -> Option<usize> {
+        (Lease { item: &var self.session[0] }).item.receive(output)
+    }
+    pub fn finish(self: &var Self, code: u64) -> Result<bool, Fault> {
+        early !(Lease { item: &var self.session[0] }).item.close(code) => Result.ok(false)
+        self.flush()?
+        Result.ok(true)
+    }
+    pub fn close(self: Self) -> Result<usize, Fault> {
+        self.socket.close()
+    }
+}
