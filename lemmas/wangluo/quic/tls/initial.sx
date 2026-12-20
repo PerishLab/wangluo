@@ -1,0 +1,238 @@
+import enigma.curve.exchange
+import wangluo.quic.wire.parameter
+import wangluo.secure.{alert, engine, offer}
+
+const extension: u16 = 57
+const none: [u8; 0] = []
+const zero: u8 = 0
+const room: usize = 16384
+const base: usize = 512
+const mark: usize = 47
+
+pub view Plan {
+    pub input: offer.Input
+    pub certificate: &[u8]
+    pub key: &[u8]
+    pub path: parameter.Route
+    pub limit: parameter.Limit
+    pub suite: u16
+}
+
+Plan : Copy {}
+
+pub struct Profile {
+    pub path: parameter.Route
+    pub limit: parameter.Limit
+    pub bytes: List<u8>
+    pub host: usize
+    pub alpn: usize
+    pub size: usize
+}
+
+pub struct Reply {
+    pub peer: parameter.Transport
+    pub share: [u8; 32]
+    flags: u8
+}
+
+Reply : Copy {}
+
+fn field(tag: u16, length: usize, output: &var [u8]) {
+    alert.store(tag, output, 0)
+    alert.store(length.as<u16>(), output, 2)
+}
+
+pub fn stamp(form: u8, length: usize, output: &var [u8]) {
+    output[0] = form
+    alert.write(length - 4, output, 1)
+}
+
+fn valid(input: offer.Input) -> bool {
+    early input.secret.len() != 32 || input.nonce.len() != 32 => false
+    early input.host.len() == 0 || input.host.len() > 255 => false
+    early input.alpn.len() < 2 || input.alpn.len() > 65 => false
+    offer.valid(input.alpn) && input.alpn[0].into<usize>() + 1 == input.alpn.len()
+}
+
+fn contains(data: &[u8], code: u16) -> bool {
+    early (data.len() & 1) != 0 => false
+    for index in 0..data.len() / 2 {
+        early alert.load(data, index * 2) == code => true
+    }
+    false
+}
+
+fn body(data: &[u8], suite: u16) -> usize {
+    early data.len() < 47 || data[0] != alert.Form.client.raw() => 0
+    early alert.load(data, 4) != alert.Version.prior.raw() || data[38] != 0 => 0
+    const stop = 41 + alert.load(data, 39).into<usize>()
+    early stop + 4 > data.len() || !contains(&data[41..stop], suite) => 0
+    early data[stop] != 1 || data[stop + 1] != 0 => 0
+    stop + 2
+}
+
+fn list(data: &[u8]) -> bool {
+    data.len() >= 2 && alert.load(data, 0).into<usize>() + 2 == data.len()
+}
+
+fn unique(seen: &[u16], tag: u16) -> bool {
+    for index in 0..seen.len() {
+        early seen[index] == tag => false
+    }
+    true
+}
+
+Reply : Self {
+    fn point(self: &var Self, data: &[u8]) -> bool {
+        early !list(data) => false
+        let at: usize = 2
+        loop {
+            early at + 4 > data.len() => break false
+            const tag = alert.load(data, at)
+            const size = alert.load(data, at + 2).into<usize>()
+            at += 4
+            early at + size > data.len() => break false
+            at += size
+            early tag != alert.Group.curve.raw() => continue
+            early size != 32 => break false
+            self.share.copy(&data[at - size..at])
+            self.flags = self.flags | 1
+            break true
+        }
+    }
+    fn modern(self: &var Self, data: &[u8]) -> bool {
+        early data.len() < 3 || data[0].into<usize>() + 1 != data.len() => false
+        early !contains(&data[1..], alert.Version.modern.raw()) => false
+        self.flags = self.flags | 2
+        true
+    }
+    fn signed(self: &var Self, data: &[u8]) -> bool {
+        early !list(data) || !contains(&data[2..], alert.Scheme.edwards.raw()) => false
+        self.flags = self.flags | 4
+        true
+    }
+    fn client(self: &var Self, tag: u16, data: &[u8]) -> bool {
+        early tag == alert.Field.share.raw() => self.point(data)
+        early tag == alert.Field.versions.raw() => self.modern(data)
+        early tag == 13 => self.signed(data)
+        true
+    }
+}
+
+Profile : Self {
+    pub fn create(plan: Plan, server: bool) -> Profile {
+        const input = plan.input
+        let profile = Profile { path: plan.path, limit: plan.limit, bytes: List.filled(room + base, zero), host: input.host.len(), alpn: input.alpn.len(), size: 0 }
+        early !valid(input) || !plan.limit.valid() || !alert.supported(plan.suite) => profile
+        early plan.certificate.len() == 0 || plan.certificate.len() > room => profile
+        early server && plan.key.len() != 32 => profile
+        early !server && plan.key.len() != 0 => profile
+        profile.bytes[..32].copy(input.secret)
+        profile.bytes[32..64].copy(input.nonce)
+        profile.bytes[64..64 + plan.key.len()].copy(plan.key)
+        profile.bytes[96..96 + profile.host].copy(input.host)
+        profile.bytes[352..352 + profile.alpn].copy(input.alpn)
+        profile.size = plan.certificate.len()
+        profile.bytes[base..base + profile.size].copy(plan.certificate)
+        profile
+    }
+    pub fn begin(self: &Self, output: &var [u8]) -> usize {
+        early self.size == 0 || output.len() < 1024 => 0
+        const input = offer.Input { host: &self.bytes[96..96 + self.host], alpn: &self.bytes[352..352 + self.alpn], secret: &self.bytes[..32], nonce: &self.bytes[32..64], session: &none, token: &none }
+        let core = engine.Engine.create()
+        const step = core.begin(input, true, output)
+        core.close()
+        early step.written < mark + 2 || step.written + 4 > output.len() => 0
+        const size = self.extend(false, &var output[step.written..])
+        early size == 0 => 0
+        const total = step.written + size
+        alert.store((total - mark - 2).as<u16>(), output, mark)
+        stamp(alert.Form.client.raw(), total, output)
+        total
+    }
+    fn extend(self: &Self, server: bool, output: &var [u8]) -> usize {
+        early output.len() < 4 => 0
+        const length = self.limit.encode(self.path, server, &var output[4..])
+        early length == 0 => 0
+        field(extension, length, output)
+        length + 4
+    }
+    pub fn server(self: &Self, suite: u16, output: &var [u8]) -> usize {
+        early output.len() < 90 || self.size == 0 => 0
+        let fixed: [u8; 20] = [0, 0, 0, 0, 0, 46, 0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32]
+        alert.store(suite, &var fixed, 1)
+        stamp(alert.Form.server.raw(), 90, output)
+        alert.store(alert.Version.prior.raw(), output, 4)
+        output[6..38].copy(&self.bytes[32..64])
+        output[38..58].copy(&fixed)
+        let secret: [u8; 32] = [0; 32]
+        secret.copy(&self.bytes[..32])
+        let share: [u8; 32] = [0; 32]
+        exchange.public(&secret, &var share)
+        alert.wipe(&var secret)
+        output[58..90].copy(&share)
+        90
+    }
+    pub fn sealed(self: &Self, output: &var [u8]) -> usize {
+        early output.len() < 256 || self.size == 0 => 0
+        field(alert.Field.alpn.raw(), self.alpn + 2, &var output[6..])
+        alert.store(self.alpn.as<u16>(), output, 10)
+        output[12..12 + self.alpn].copy(&self.bytes[352..352 + self.alpn])
+        const size = self.extend(true, &var output[12 + self.alpn..])
+        early size == 0 => 0
+        const total = size + 12 + self.alpn
+        alert.store((total - 6).as<u16>(), output, 4)
+        stamp(alert.Form.sealed.raw(), total, output)
+        total
+    }
+    fn protocol(self: &Self, data: &[u8], server: bool, reply: &var Reply) -> bool {
+        early !list(data) || !offer.valid(&data[2..]) => false
+        early server && data.len() != self.alpn + 2 => false
+        early !offer.contains(&data[2..], &self.bytes[353..352 + self.alpn]) => false
+        reply.flags = reply.flags | 8
+        true
+    }
+    pub fn parse(self: &Self, data: &[u8], suite: u16, server: bool) -> Reply {
+        const bad = Reply { peer: parameter.Transport.empty(), share: [0; 32], flags: 0 }
+        let reply = bad
+        let at = offset(data, suite.into<u32>(), server)
+        early at == 0 || !list(&data[at..]) => bad
+        at += 2
+        let seen: [u16; 32] = [0; 32]
+        for index in 0..seen.len() {
+            early at == data.len() => break
+            early at + 4 > data.len() => bad
+            const tag = alert.load(data, at)
+            const size = alert.load(data, at + 2).into<usize>()
+            at += 4
+            early at + size > data.len() || !unique(&seen[..index], tag) => bad
+            seen[index] = tag
+            const value = &data[at..at + size]
+            at += size
+            early tag == extension && !self.transport(value, server, &var reply) => bad
+            early tag == alert.Field.alpn.raw() && !self.protocol(value, server, &var reply) => bad
+            early !server && !reply.client(tag, value) => bad
+            early server && !allowed(tag, size) => bad
+        }
+        early at != data.len() || (reply.flags & 8) == 0 => bad
+        early !server && reply.flags != 15 => bad
+        reply
+    }
+    fn transport(self: &Self, data: &[u8], server: bool, reply: &var Reply) -> bool {
+        const peer = parameter.Transport.decode(data, self.path, server)
+        const prior = *reply
+        *reply = Reply { peer, ..prior }
+        reply.peer.valid
+    }
+}
+
+fn allowed(tag: u16, size: usize) -> bool {
+    early tag == extension || tag == alert.Field.alpn.raw() => true
+    tag == alert.Field.sni.raw() && size == 0
+}
+
+fn offset(data: &[u8], suite: u32, server: bool) -> usize {
+    early !server => body(data, suite.as<u16>())
+    early data.len() < 6 || data[0] != alert.Form.sealed.raw() => 0
+    4
+}

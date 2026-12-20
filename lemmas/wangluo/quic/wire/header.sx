@@ -1,0 +1,146 @@
+import wangluo.quic.wire.integer
+import wangluo.secure.alert
+
+pub enum Kind: u8 {
+    initial = 0
+    zero = 1
+    hand = 2
+    retry = 3
+    live = 4
+}
+
+Kind : Copy {}
+
+pub const maximum: usize = 20
+pub const minimum: usize = 1200
+pub const tag: usize = 16
+
+pub struct Head {
+    pub kind: u8
+    pub offset: usize
+    pub end: usize
+    pub target: usize
+    pub source: usize
+    pub token: usize
+}
+
+Head : Copy {}
+
+pub view Route {
+    pub target: &[u8]
+    pub source: &[u8]
+    pub token: &[u8]
+}
+
+Route : Copy {}
+
+pub struct Number {
+    pub kind: u8
+    pub value: u64
+    pub width: usize
+    pub length: usize
+}
+
+Number : Copy {}
+
+fn fail() -> Head {
+    Head { kind: Kind.retry.raw(), offset: 0, end: 0, target: 0, source: 0, token: 0 }
+}
+
+pub fn parse(data: &[u8], width: usize) -> Head {
+    early data.len() == 0 || (data[0] & 64) == 0 => fail()
+    early (data[0] & 128) == 0 => short(data.len(), width)
+    early data.len() < 7 || alert.quad(&data[1..5]) != 1 => fail()
+    const target = data[5].into<usize>()
+    early target > maximum || data.len() < 7 + target => fail()
+    const source = data[6 + target].into<usize>()
+    const at = 7 + target + source
+    early source > maximum || at >= data.len() => fail()
+    const kind = (data[0] >> 4) & 3
+    let head = Head { kind, offset: at, end: data.len(), target, source, token: at }
+    early kind == Kind.retry.raw() && data.len() <= at + tag => fail()
+    early kind == Kind.retry.raw() => head
+    let cursor = integer.Cursor { at }
+    early kind == Kind.initial.raw() && !skip(data, &var cursor, &var head) => fail()
+    const length = cursor.take(data)
+    early length < 1 || length > (data.len() - cursor.at).into<u64>() => fail()
+    head.offset = cursor.at
+    head.end = cursor.at + length.as<usize>()
+    head
+}
+
+fn short(size: usize, width: usize) -> Head {
+    early width > maximum || size <= 1 + width => fail()
+    Head { kind: Kind.live.raw(), offset: 1 + width, end: size, target: width, source: 0, token: 0 }
+}
+
+fn skip(data: &[u8], cursor: &var integer.Cursor, head: &var Head) -> bool {
+    const size = cursor.take(data)
+    early size > (data.len() - cursor.at).into<u64>() => false
+    head.token = cursor.at
+    cursor.at += size.as<usize>()
+    true
+}
+
+pub fn restore(expected: u64, low: u64, width: usize) -> u64 {
+    early width == 0 || width > 4 || expected > integer.limit => integer.invalid
+    const window: u64 = 1 << (width * 8).as<u64>()
+    early low >= window => integer.invalid
+    const candidate = (expected / window) * window + low
+    const half = window / 2
+    early candidate + half <= expected && candidate <= integer.limit - window => candidate + window
+    early candidate > expected + half && candidate >= window => candidate - window
+    candidate
+}
+
+fn prefix(path: Route, number: Number, output: &var [u8]) -> usize {
+    const size = path.target.len()
+    const width = path.source.len()
+    early size > maximum || width > maximum || output.len() < 1 + size => 0
+    const flags = (number.width - 1).as<u8>()
+    early number.kind == Kind.live.raw() => small(path, flags, output)
+    early number.kind > Kind.retry.raw() || output.len() < 7 + size + width => 0
+    output[0] = 192 | (number.kind << 4) | flags
+    alert.put(1, &var output[1..5])
+    output[5] = size.as<u8>()
+    output[6..6 + size].copy(path.target)
+    output[6 + size] = width.as<u8>()
+    output[7 + size..7 + size + width].copy(path.source)
+    let cursor = integer.Cursor { at: 7 + size + width }
+    early number.kind == Kind.retry.raw() => extend(path.token, cursor.at, output)
+    early number.kind == Kind.initial.raw() && !token(path.token, &var cursor, output) => 0
+    early !cursor.put(number.length.into<u64>() + number.width.into<u64>(), output) => 0
+    cursor.at
+}
+
+fn small(path: Route, flags: u8, output: &var [u8]) -> usize {
+    const data = path.target
+    output[0] = 64 | flags
+    output[1..1 + data.len()].copy(data)
+    1 + data.len()
+}
+
+fn extend(data: &[u8], at: usize, output: &var [u8]) -> usize {
+    early data.len() > output.len() - at => 0
+    output[at..at + data.len()].copy(data)
+    at + data.len()
+}
+
+fn token(data: &[u8], cursor: &var integer.Cursor, output: &var [u8]) -> bool {
+    early !cursor.put(data.len().into<u64>(), output) => false
+    cursor.at = extend(data, cursor.at, output)
+    cursor.at != 0
+}
+
+pub fn write(path: Route, number: Number, output: &var [u8]) -> usize {
+    early number.width == 0 || number.width > 4 => 0
+    early number.value > integer.limit || number.length.into<u64>() > integer.limit => 0
+    const at = prefix(path, number, output)
+    early at == 0 || number.kind == Kind.retry.raw() => at
+    early at + number.width > output.len() => 0
+    for index in 0..number.width {
+        const shift = ((number.width - index - 1) * 8).as<u64>()
+        output[at + index] = ((number.value >> shift) & 255).as<u8>()
+    }
+    at + number.width
+}

@@ -1,0 +1,240 @@
+import wangluo.quic.history
+import wangluo.quic.wire.{frame, integer}
+
+const unit: u64 = 1200
+const cap: u64 = 12000
+const width: usize = 1100
+pub const count: usize = 64
+const zero: u8 = 0
+const back: u64 = 333
+
+pub struct Ticket {
+    pub level: usize
+    pub number: u64
+    pub time: u64
+    pub length: usize
+    pub size: usize
+    pub repeat: bool
+}
+
+Ticket : Copy {}
+
+struct Delay {
+    latest: u64
+    average: u64
+    spread: u64
+    minimum: u64
+    shift: u64
+    maximum: u64
+}
+
+struct Window {
+    flight: u64
+    limit: u64
+    bound: u64
+    epoch: u64
+    credit: u64
+}
+
+pub struct Queue {
+    pub book: history.Book
+    slots: List<Ticket>
+    bytes: List<u8>
+    delay: Delay
+    window: Window
+}
+
+fn tickets(raw: &[u8]) -> List<Ticket> {
+    raw.map((index) {
+        index
+        Ticket { level: 0, number: integer.invalid, time: 0, length: 0, size: 0, repeat: false }
+    })
+}
+
+Delay : Self {
+    fn sample(self: &var Self, span: u64, wait: u64) {
+        const safe = integer.maximum(1, span)
+        self.latest = safe
+        self.shift = 0
+        early self.minimum == 0 => self.first(safe)
+        self.minimum = safe - integer.elapsed(safe, self.minimum)
+        const actual = adjust(safe, self.minimum, wait)
+        const diff = integer.elapsed(actual, self.average) + integer.elapsed(self.average, actual)
+        self.spread = (3 * self.spread + diff) / 4
+        self.average = (7 * self.average + actual) / 8
+    }
+    fn first(self: &var Self, value: u64) {
+        self.minimum = value
+        self.average = value
+        self.spread = value / 2
+    }
+    fn span(self: &Self, live: bool) -> u64 {
+        const base = self.average + integer.maximum(self.spread * 4, 1)
+        early live => (base + self.maximum) << self.shift
+        base << self.shift
+    }
+    fn bound(self: &Self) -> u64 {
+        (integer.maximum(self.latest, self.average) * 9 + 7) / 8
+    }
+}
+
+fn adjust(value: u64, floor: u64, wait: u64) -> u64 {
+    early value >= floor + wait => value - wait
+    value
+}
+
+Window : Self {
+    fn release(self: &var Self, item: Ticket, lost: bool, now: u64) {
+        const size = item.size.into<u64>()
+        self.flight -= size
+        early self.epoch != 0 && item.time <= self.epoch
+        early lost => self.cut(now)
+        early self.limit < self.bound => self.grow(size)
+        self.credit += size * unit
+        const amount = self.credit / self.limit
+        self.credit = self.credit % self.limit
+        self.grow(amount)
+    }
+    fn grow(self: &var Self, size: u64) {
+        self.limit += size
+    }
+    fn cut(self: &var Self, now: u64) {
+        self.epoch = now
+        self.limit = integer.maximum(2 * unit, self.limit / 2)
+        self.bound = self.limit
+        self.credit = 0
+    }
+}
+
+Queue : Self {
+    pub fn create() -> Queue {
+        const raw: [u8; 64] = [0; 64]
+        const delay = Delay { latest: back, average: back, spread: back / 2, minimum: 0, shift: 0, maximum: 25 }
+        const window = Window { flight: 0, limit: cap, bound: integer.invalid, epoch: 0, credit: 0 }
+        Queue { book: history.Book.create(), slots: tickets(&raw), bytes: List.filled(count * width, zero), delay, window }
+    }
+    pub fn discard(self: &var Self, floor: usize) {
+        for index in 0..count {
+            let item = self.slots[index]
+            early item.level >= floor || item.length == 0 => continue
+            self.window.flight -= item.size.into<u64>()
+            item.length = 0
+            item.size = 0
+            self.slots[index] = item
+        }
+    }
+    pub fn free(self: &Self) -> usize {
+        let total: usize = 0
+        for index in 0..count {
+            early self.slots[index].length != 0 => continue
+            total += 1
+        }
+        total
+    }
+    pub fn push(self: &var Self, level: usize, data: &[u8], repeat: bool) -> bool {
+        early data.len() == 0 || data.len() > width || level >= 3 => false
+        for index in 0..count {
+            early self.slots[index].length != 0 => continue
+            const at = index * width
+            self.bytes[at..at + data.len()].copy(data)
+            self.slots[index] = Ticket { level, length: data.len(), number: integer.invalid, time: 0, size: 0, repeat }
+            early true => true
+        }
+        false
+    }
+    pub fn select(self: &Self) -> usize {
+        early self.window.flight + unit > self.window.limit && self.delay.shift == 0 => count
+        for level in 0..3 {
+            for index in 0..count {
+                const item = self.slots[index]
+                early item.level == level && item.length > 0 && item.size == 0 => index
+            }
+        }
+        count
+    }
+    pub fn fetch(self: &Self, index: usize, output: &var [u8]) -> Ticket {
+        const item = self.slots[index]
+        const at = index * width
+        output[..item.length].copy(&self.bytes[at..at + item.length])
+        item
+    }
+    pub fn sent(self: &var Self, index: usize, stamp: Ticket) {
+        self.window.flight += stamp.size.into<u64>()
+        self.slots[index] = stamp
+    }
+    fn release(self: &var Self, index: usize, lost: bool, now: u64) {
+        let item = self.slots[index]
+        self.window.release(item, lost, now)
+        item.size = 0
+        item.number = integer.invalid
+        self.slots[index] = item
+        early lost && item.repeat
+        item.length = 0
+        self.slots[index] = item
+    }
+    fn range(self: &var Self, level: usize, span: frame.Range, now: u64) {
+        for index in 0..count {
+            const item = self.slots[index]
+            early item.level != level || item.number < span.low || item.number > span.high => continue
+            early item.size == 0 => continue
+            self.release(index, false, now)
+            early item.number != self.book.get(level).top - 1 => continue
+            self.delay.sample(integer.elapsed(now, item.time), 0)
+        }
+    }
+    pub fn accept(self: &var Self, level: usize, data: &[u8], now: u64) -> bool {
+        const item = frame.parse(data)
+        early item.end == 0 || !self.book.confirm(level, item.number) => false
+        let cursor = integer.Cursor { at: item.start }
+        let high = item.number
+        for index in 0..item.value.as<usize>() + 1 {
+            const span = frame.next(data, &var cursor, high)
+            self.range(level, span, now)
+            early index.into<u64>() == item.value => break
+            high = frame.lower(data, &var cursor, span.low)
+        }
+        self.detect(now)
+        true
+    }
+    fn detect(self: &var Self, now: u64) {
+        for index in 0..count {
+            const item = self.slots[index]
+            const top = self.book.get(item.level).top
+            early item.size == 0 || item.number >= top => continue
+            early top - item.number <= 3 && integer.elapsed(now, item.time) < self.delay.bound() => continue
+            self.release(index, true, now)
+        }
+    }
+    fn due(self: &Self, item: Ticket) -> u64 {
+        early item.size == 0 => integer.invalid
+        const span = self.wait(item)
+        early span > integer.invalid - item.time => integer.invalid
+        item.time + span
+    }
+    fn wait(self: &Self, item: Ticket) -> u64 {
+        early item.number < self.book.get(item.level).top => self.delay.bound()
+        self.delay.span(item.level == 2)
+    }
+    pub fn deadline(self: &Self) -> u64 {
+        let due = integer.invalid
+        for index in 0..count {
+            const time = self.due(self.slots[index])
+            early time >= due => continue
+            due = time
+        }
+        due
+    }
+    pub fn expire(self: &var Self, now: u64) {
+        self.detect(now)
+        const due = self.deadline()
+        early due > now || due == integer.invalid
+        for index in 0..count {
+            const item = self.slots[index]
+            early self.due(item) != due => continue
+            self.release(index, true, now)
+            early self.delay.shift >= 10 => break
+            self.delay.shift += 1
+            break
+        }
+    }
+}

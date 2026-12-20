@@ -1,0 +1,128 @@
+import enigma.curve.exchange
+import wangluo.quic.loss
+import wangluo.quic.tls.{flight, initial, proof}
+import wangluo.quic.wire.{crypto, parameter}
+import wangluo.secure.{alert, hkdf, offer}
+
+const none: [u8; 0] = []
+const zero: u8 = 0
+
+pub struct Status {
+    pub server: bool
+    pub suite: u16
+    pub stage: usize
+}
+
+pub struct Engine {
+    pub profile: initial.Profile
+    pub peer: parameter.Transport
+    pub state: Status
+    record: proof.Record
+    schedule: hkdf.Schedule
+    keys: List<u8>
+}
+
+fn choose(pair: crypto.Material, server: bool) -> hkdf.Material {
+    early server => pair.server
+    pair.client
+}
+
+Engine : Self {
+    pub fn create(plan: initial.Plan, server: bool) -> Engine {
+        const state = Status { server, suite: plan.suite, stage: 0 }
+        Engine { profile: initial.Profile.create(plan, server), peer: parameter.Transport.empty(), state, record: proof.Record.create(), schedule: hkdf.Schedule.start(&none), keys: List.filled(64, zero) }
+    }
+    pub fn begin(self: &var Self, queue: &var loss.Queue) -> bool {
+        early self.profile.size == 0 => false
+        early self.state.server => true
+        let data: [u8; 1024] = [0; 1024]
+        const size = self.profile.begin(&var data)
+        self.record.add(&data[..size]) && flight.send(&data[..size], 0, queue)
+    }
+    pub fn key(self: &Self, level: usize, server: bool) -> hkdf.Material {
+        early level == 0 => choose(crypto.initial(&self.profile.path.origin), server)
+        early level == 1 => self.secret(server)
+        const seed = self.schedule.pick(!server)
+        hkdf.Seed.from(&seed).packet(self.state.suite)
+    }
+    fn secret(self: &Self, server: bool) -> hkdf.Material {
+        early server => hkdf.Seed.from(&self.keys[32..64]).packet(self.state.suite)
+        hkdf.Seed.from(&self.keys[..32]).packet(self.state.suite)
+    }
+    fn agree(self: &var Self, share: &[u8]) -> bool {
+        let shared: [u8; 32] = [0; 32]
+        const ok = exchange.agree(&self.profile.bytes[..32], share, &var shared)
+        alert.wipe(&var self.profile.bytes[..32])
+        early !ok => false
+        const digest = self.record.digest()
+        const done = self.schedule.hand(&shared, &digest)
+        alert.wipe(&var shared)
+        early !done => false
+        const left = self.schedule.client()
+        const right = self.schedule.server()
+        self.keys[..32].copy(&left)
+        self.keys[32..64].copy(&right)
+        self.state.stage = 1
+        true
+    }
+    fn client(self: &var Self, data: &[u8]) -> bool {
+        early data.len() < 4 || data[0] != alert.Form.server.raw() => false
+        const reply = offer.parse(&data[4..], &none, true)
+        early reply.alert != alert.Code.none.raw() || reply.flags != offer.Flag.share.raw() => false
+        self.state.suite = reply.suite
+        self.record.add(data) && self.agree(&reply.share)
+    }
+    fn server(self: &var Self, data: &[u8], queue: &var loss.Queue) -> bool {
+        const reply = self.profile.parse(data, self.state.suite, false)
+        early !reply.peer.valid || !self.record.add(data) => false
+        self.peer.install(&reply.peer)
+        let output: [u8; 256] = [0; 256]
+        const size = self.profile.server(self.state.suite, &var output)
+        early !self.record.add(&output[..size]) || !self.agree(&reply.share) => false
+        early !flight.send(&output[..size], 0, queue) => false
+        const at = self.record.used
+        const length = self.profile.sealed(&var output)
+        early length == 0 || !self.record.add(&output[..length]) => false
+        early !self.record.issue(&self.profile) || !self.record.finish(&self.keys[32..64]) => false
+        const digest = self.record.digest()
+        early !self.schedule.master(&digest) => false
+        flight.send(&self.record.bytes[at..self.record.used], 1, queue)
+    }
+    fn verify(self: &var Self, data: &[u8], now: u64, queue: &var loss.Queue) -> bool {
+        const part = proof.span(data, 0, alert.Form.sealed.raw())
+        early part.end == 0 => false
+        const reply = self.profile.parse(&data[..part.end], self.state.suite, true)
+        early !reply.peer.valid || !self.record.add(&data[..part.end]) => false
+        const count = self.record.verify(&data[part.end..], &self.profile, now)
+        early count == 0 || !self.record.accept(&data[part.end + count..], &self.keys[32..64]) => false
+        const digest = self.record.digest()
+        early !self.schedule.master(&digest) => false
+        const at = self.record.used
+        early !self.record.finish(&self.keys[..32]) => false
+        early !flight.send(&self.record.bytes[at..self.record.used], 1, queue) => false
+        self.peer.install(&reply.peer)
+        self.state.stage = 2
+        true
+    }
+    fn confirm(self: &var Self, data: &[u8], queue: &var loss.Queue) -> bool {
+        early !self.record.accept(data, &self.keys[..32]) => false
+        const done: [u8; 1] = [30]
+        self.state.stage = 2
+        queue.push(2, &done, true)
+    }
+    pub fn feed(self: &var Self, data: &[u8], now: u64, queue: &var loss.Queue) -> bool {
+        early self.state.stage > 1 => false
+        early self.state.stage == 0 && self.state.server => self.server(data, queue)
+        early self.state.stage == 0 => self.client(data)
+        early self.state.server => self.confirm(data, queue)
+        self.verify(data, now, queue)
+    }
+    pub fn retire(self: &var Self) {
+        alert.wipe(&var self.keys[..64])
+        alert.wipe(&var self.profile.bytes[..96])
+    }
+    pub fn wipe(self: &var Self) {
+        self.schedule.wipe()
+        self.retire()
+    }
+}

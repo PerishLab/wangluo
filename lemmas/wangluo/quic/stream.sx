@@ -1,0 +1,256 @@
+import wangluo.quic.wire.{frame, integer, parameter}
+
+const count: usize = 32
+const width: usize = 16384
+const zero: u8 = 0
+pub const chunk: usize = 1024
+
+struct Sink {
+    base: u64
+    high: u64
+    end: u64
+    window: u64
+}
+
+Sink : Copy {}
+
+struct Pipe {
+    sink: Sink
+    sent: u64
+    limit: u64
+    active: bool
+    closed: bool
+    reset: bool
+}
+
+Pipe : Copy {}
+
+struct Flow {
+    sent: u64
+    limit: u64
+    high: u64
+    window: u64
+    both: u64
+    single: u64
+}
+
+pub struct Bank {
+    slots: List<Pipe>
+    flow: Flow
+    data: List<u8>
+    marks: List<u8>
+    local: u64
+    maximum: u64
+}
+
+pub struct Read {
+    pub size: usize
+    pub done: bool
+    pub reset: bool
+}
+
+Read : Copy {}
+
+pub fn side(server: bool) -> u64 {
+    early server => 1
+    0
+}
+
+fn channel(single: bool) -> u64 {
+    early single => 2
+    0
+}
+
+fn smaller(left: u64, right: u64) -> u64 {
+    early left < right => left
+    right
+}
+
+fn credit(index: usize, local: u64, peer: &parameter.Transport) -> u64 {
+    early (index & 2) != 0 => peer.get(7)
+    early (index & 1).into<u64>() == local => peer.get(6)
+    peer.get(5)
+}
+
+fn delta(high: u64, end: u64) -> u64 {
+    early high < end => end - high
+    0
+}
+
+fn finish(done: bool) -> u8 {
+    early done => 15
+    14
+}
+
+fn slots(raw: &[u8]) -> List<Pipe> {
+    raw.map((index) {
+        index
+        Pipe { sink: Sink { base: 0, high: 0, end: integer.invalid, window: 0 }, sent: 0, limit: 0, active: false, closed: false, reset: false }
+    })
+}
+
+Bank : Self {
+    pub fn create(server: bool, limit: parameter.Limit) -> Bank {
+        const sink = Sink { base: 0, high: 0, end: integer.invalid, window: limit.stream }
+        const empty: [u8; 32] = [0; 32]
+        let table = slots(&empty)
+        for index in 0..count {
+            table[index] = Pipe { sink, sent: 0, limit: 0, active: false, closed: false, reset: false }
+        }
+        const flow = Flow { sent: 0, limit: 0, high: 0, window: limit.total, both: 0, single: 0 }
+        Bank { slots: table, flow, data: List.filled(count * width, zero), marks: List.filled(count * width, zero), local: side(server), maximum: limit.count }
+    }
+    pub fn grant(self: &var Self, peer: &parameter.Transport) {
+        early !peer.valid
+        self.flow.limit = peer.get(4)
+        self.flow.both = peer.get(8)
+        self.flow.single = peer.get(9)
+        for index in 0..count {
+            const pipe = self.slots[index]
+            self.slots[index] = Pipe { limit: credit(index, self.local, peer), ..pipe }
+        }
+    }
+    fn bound(self: &Self, single: bool) -> u64 {
+        early single => self.flow.single
+        self.flow.both
+    }
+    pub fn open(self: &var Self, single: bool) -> u64 {
+        const base = self.local + channel(single)
+        const bound = smaller(self.bound(single), 8).as<usize>()
+        for index in 0..bound {
+            const number = base + index.into<u64>() * 4
+            early !self.ready(number) => self.activate(number)
+        }
+        integer.invalid
+    }
+    fn activate(self: &var Self, number: u64) -> u64 {
+        const index = number.as<usize>()
+        const pipe = self.slots[index]
+        self.slots[index] = Pipe { active: true, ..pipe }
+        number
+    }
+    pub fn ready(self: &Self, number: u64) -> bool {
+        early number >= count.into<u64>() => false
+        self.slots[number.as<usize>()].active
+    }
+    fn admit(self: &var Self, number: u64) -> bool {
+        early number >= count.into<u64>() => false
+        early (number & 1) == self.local => (number & 2) == 0 && self.ready(number)
+        early number / 4 >= self.maximum => false
+        for index in 0..(number / 4).as<usize>() + 1 {
+            const slot = index * 4 + (number & 3).as<usize>()
+            const pipe = self.slots[slot]
+            self.slots[slot] = Pipe { active: true, ..pipe }
+        }
+        true
+    }
+    pub fn extend(self: &var Self, item: frame.Frame) -> bool {
+        early item.kind == frame.Kind.maximum.raw() => self.raise(item.number)
+        early item.kind == frame.Kind.window.raw() => self.expand(item.number, item.offset)
+        early item.number > parameter.cap => false
+        early item.kind == frame.Kind.both.raw() => self.more(item.number)
+        self.flow.single += delta(self.flow.single, item.number)
+        true
+    }
+    fn raise(self: &var Self, value: u64) -> bool {
+        self.flow.limit += delta(self.flow.limit, value)
+        true
+    }
+    fn more(self: &var Self, value: u64) -> bool {
+        self.flow.both += delta(self.flow.both, value)
+        true
+    }
+    fn expand(self: &var Self, number: u64, value: u64) -> bool {
+        early !self.ready(number) || (number & 3) == (3 - self.local) => false
+        const index = number.as<usize>()
+        let pipe = self.slots[index]
+        pipe.limit += delta(pipe.limit, value)
+        self.slots[index] = pipe
+        true
+    }
+    pub fn plan(self: &Self, number: u64, length: usize, done: bool) -> frame.Frame {
+        const bad = frame.make(0, 0, 0, 0)
+        early !self.ready(number) || (number & 3) == (3 - self.local) => bad
+        const pipe = self.slots[number.as<usize>()]
+        early pipe.closed => bad
+        const free = smaller(pipe.limit - pipe.sent, self.flow.limit - self.flow.sent)
+        const take = smaller(smaller(length.into<u64>(), chunk.into<u64>()), free)
+        const last = done && take == length.into<u64>()
+        early take == 0 && !last => bad
+        frame.make(finish(last), number, pipe.sent, take)
+    }
+    pub fn commit(self: &var Self, item: frame.Frame) {
+        const index = item.number.as<usize>()
+        let pipe = self.slots[index]
+        pipe.sent += item.value
+        pipe.closed = (item.kind & 1) != 0
+        self.slots[index] = pipe
+        self.flow.sent += item.value
+    }
+    pub fn accept(self: &var Self, item: frame.Frame, body: &[u8]) -> bool {
+        early !self.admit(item.number) => false
+        const index = item.number.as<usize>()
+        let sink = self.slots[index].sink
+        const reset = item.kind == frame.Kind.reset.raw()
+        const end = final(item, body.len(), reset)
+        const last = reset || (item.kind & 1) != 0
+        early end > sink.window || end > sink.end => false
+        early last && end < sink.high => false
+        early last && sink.end != integer.invalid && end != sink.end => false
+        const extra = delta(sink.high, end)
+        early extra > self.flow.window - self.flow.high => false
+        early !reset && !self.store(item, body, sink.base) => false
+        self.flow.high += extra
+        sink.high += extra
+        sink.end = smaller(sink.end, mark(last, end))
+        const pipe = self.slots[index]
+        self.slots[index] = Pipe { sink, reset: reset || pipe.reset, ..pipe }
+        true
+    }
+    fn store(self: &var Self, item: frame.Frame, body: &[u8], base: u64) -> bool {
+        for index in 0..body.len() {
+            const offset = item.offset + index.into<u64>()
+            early offset < base => continue
+            early offset - base >= width.into<u64>() => false
+            const at = item.number.as<usize>() * width + (offset % width.into<u64>()).as<usize>()
+            early self.marks[at] != 0 && self.data[at] != body[index] => false
+            self.marks[at] = 1
+            self.data[at] = body[index]
+        }
+        true
+    }
+    pub fn read(self: &var Self, number: u64, output: &var [u8]) -> Read {
+        early !self.ready(number) => Read { size: 0, done: false, reset: false }
+        const index = number.as<usize>()
+        const pipe = self.slots[index]
+        early pipe.reset => Read { size: 0, done: true, reset: true }
+        let sink = pipe.sink
+        let size: usize = 0
+        for step in 0..output.len() {
+            const at = index * width + (sink.base % width.into<u64>()).as<usize>()
+            early self.marks[at] == 0 => break
+            output[step] = self.data[at]
+            self.marks[at] = 0
+            sink.base += 1
+            size += 1
+        }
+        sink.window = smaller(integer.limit, sink.window + size.into<u64>())
+        self.flow.window = smaller(integer.limit, self.flow.window + size.into<u64>())
+        self.slots[index] = Pipe { sink, ..pipe }
+        Read { size, done: sink.end == sink.base, reset: false }
+    }
+    pub fn window(self: &Self, number: u64) -> frame.Frame {
+        early !self.ready(number) => frame.make(frame.Kind.maximum.raw(), self.flow.window, 0, 0)
+        frame.make(frame.Kind.window.raw(), number, self.slots[number.as<usize>()].sink.window, 0)
+    }
+}
+
+fn final(item: frame.Frame, length: usize, reset: bool) -> u64 {
+    early reset => item.value
+    item.offset + length.into<u64>()
+}
+
+fn mark(last: bool, end: u64) -> u64 {
+    early last => end
+    integer.invalid
+}

@@ -1,0 +1,226 @@
+import wangluo.quic.{packet, stream}
+import wangluo.quic.tls.initial
+import wangluo.quic.wire.{frame, integer}
+
+const none: [u8; 0] = []
+const zero: u8 = 0
+const width: usize = 1100
+const room: usize = 16
+
+struct Store {
+    bytes: List<u8>
+    lengths: [usize; 16]
+    head: usize
+    count: usize
+}
+
+pub struct Session {
+    link: packet.Link
+    bank: stream.Bank
+    store: Store
+    pending: u64
+    closed: bool
+    closing: u64
+}
+
+fn quiet(kind: u8) -> bool {
+    early kind == frame.Kind.close.raw() || kind == frame.Kind.reason.raw() => true
+    kind == frame.Kind.padding.raw() || kind == frame.Kind.receipt.raw() || kind == frame.Kind.count.raw()
+}
+
+fn allowed(kind: u8, level: usize) -> bool {
+    early level == 2 || kind <= frame.Kind.count.raw() => true
+    kind == frame.Kind.crypto.raw() || kind == frame.Kind.close.raw()
+}
+
+fn mask(number: u64) -> u64 {
+    const one: u64 = 1
+    one << number
+}
+
+Store : Self {
+    fn create() -> Store {
+        Store { bytes: List.filled(room * width, zero), lengths: [0; 16], head: 0, count: 0 }
+    }
+    fn push(self: &var Self, data: &[u8]) -> bool {
+        early data.len() > width => false
+        early self.count == room => true
+        const index = (self.head + self.count) % room
+        const at = index * width
+        self.bytes[at..at + data.len()].copy(data)
+        self.lengths[index] = data.len()
+        self.count += 1
+        true
+    }
+    fn pop(self: &var Self, output: &var [u8]) -> Option<usize> {
+        early self.count == 0 => Option.none
+        const length = self.lengths[self.head]
+        early length > output.len() => Option.none
+        const at = self.head * width
+        output[..length].copy(&self.bytes[at..at + length])
+        self.head = (self.head + 1) % room
+        self.count -= 1
+        Option.some(length)
+    }
+}
+
+Session : Self {
+    pub fn create(plan: initial.Plan, server: bool) -> Session {
+        let link = packet.Link.create(plan, server)
+        const closed = !link.begin()
+        Session { link, bank: stream.Bank.create(server, plan.limit), store: Store.create(), pending: 0, closed, closing: integer.invalid }
+    }
+    pub fn ready(self: &Self) -> bool {
+        !self.closed && self.closing == integer.invalid && self.link.core.state.stage == 2
+    }
+    pub fn stopped(self: &Self) -> bool {
+        self.closed
+    }
+    pub fn confirmed(self: &Self) -> bool {
+        self.ready() && self.link.confirmed
+    }
+    pub fn protocol(self: &Self, output: &var [u8]) -> usize {
+        early !self.ready() => 0
+        const size = self.link.core.profile.alpn - 1
+        early output.len() < size => 0
+        output[..size].copy(&self.link.core.profile.bytes[353..353 + size])
+        size
+    }
+    pub fn deadline(self: &Self) -> u64 {
+        early self.closed => integer.invalid
+        self.link.queue.deadline()
+    }
+    pub fn expire(self: &var Self, now: u64) {
+        early self.closed
+        self.link.queue.expire(now)
+    }
+    pub fn open(self: &var Self, single: bool) -> u64 {
+        early !self.ready() => integer.invalid
+        self.bank.open(single)
+    }
+    pub fn write(self: &var Self, number: u64, data: &[u8], done: bool) -> Option<usize> {
+        early !self.ready() => Option.none
+        const item = self.bank.plan(number, data.len(), done)
+        const size = item.value.as<usize>()
+        early item.kind == 0 || !self.link.push(item, &data[..size], true) => Option.none
+        self.bank.commit(item)
+        Option.some(size)
+    }
+    pub fn read(self: &var Self, number: u64, output: &var [u8]) -> stream.Read {
+        early !self.ready() => stream.Read { size: 0, done: false, reset: false }
+        const result = self.bank.read(number, output)
+        early result.size == 0 => result
+        self.pending = self.pending | mask(number) | mask(32)
+        result
+    }
+    fn update(self: &var Self) {
+        early self.pending == 0
+        for index in 0..33 {
+            const number = index.into<u64>()
+            const bit = mask(number)
+            early (self.pending & bit) == 0 => continue
+            early !self.link.push(self.bank.window(number), &none, true) => break
+            self.pending = self.pending ^ bit
+        }
+    }
+    pub fn send(self: &var Self, data: &[u8]) -> bool {
+        early !self.ready() || data.len() >= width => false
+        const size = data.len().into<u64>()
+        early size + integer.width(size).into<u64>() + 1 > self.link.core.peer.get(32) => false
+        self.link.push(frame.make(frame.Kind.sized.raw(), 0, 0, 0), data, false)
+    }
+    pub fn receive(self: &var Self, output: &var [u8]) -> Option<usize> {
+        early !self.ready() => Option.none
+        self.store.pop(output)
+    }
+    pub fn close(self: &var Self, code: u64) -> bool {
+        early !self.ready() || code > integer.limit => false
+        self.closing = code
+        true
+    }
+    fn stop(self: &var Self, result: bool) -> bool {
+        self.closed = true
+        self.link.drop()
+        result
+    }
+    fn crypto(self: &var Self, level: usize, data: &[u8], now: u64) -> bool {
+        early level == 2 => false
+        early level < self.link.core.state.stage => true
+        const item = frame.parse(data)
+        early !self.link.accept(item, &data[item.start..item.end], now) => false
+        early !self.ready() => true
+        self.bank.grant(&self.link.core.peer)
+        true
+    }
+    fn control(self: &var Self, item: frame.Frame, body: &[u8]) -> bool {
+        const kind = item.kind
+        early frame.stream(kind) || kind == frame.Kind.reset.raw() => self.bank.accept(item, body)
+        early kind >= frame.Kind.maximum.raw() && kind <= frame.Kind.single.raw() => self.bank.extend(item)
+        early kind == frame.Kind.challenge.raw() => self.link.push(frame.make(frame.Kind.response.raw(), 0, 0, 0), body, true)
+        early kind == frame.Kind.done.raw() => self.link.done()
+        early kind == frame.Kind.gram.raw() || kind == frame.Kind.sized.raw() => self.gram(item, body)
+        early kind == frame.Kind.stop.raw() => self.reset(item)
+        kind != frame.Kind.token.raw() || !self.link.core.state.server
+    }
+    fn reset(self: &var Self, item: frame.Frame) -> bool {
+        const plan = self.bank.plan(item.number, 0, true)
+        early plan.kind == 0 => false
+        early !self.link.push(frame.make(frame.Kind.reset.raw(), item.number, item.offset, plan.offset), &none, true) => false
+        self.bank.commit(plan)
+        true
+    }
+    fn gram(self: &var Self, item: frame.Frame, data: &[u8]) -> bool {
+        early item.end.into<u64>() > self.link.core.profile.limit.gram => false
+        self.store.push(data)
+    }
+    fn apply(self: &var Self, head: packet.Packet, data: &[u8], now: u64) -> bool {
+        const item = frame.parse(data)
+        const kind = item.kind
+        early kind <= frame.Kind.ping.raw() => true
+        early kind <= frame.Kind.count.raw() => self.link.queue.accept(head.level, data, now)
+        const body = &data[item.start..item.end]
+        early kind == frame.Kind.crypto.raw() => self.crypto(head.level, data, now)
+        early kind == frame.Kind.close.raw() || kind == frame.Kind.reason.raw() => self.stop(true)
+        self.control(item, body)
+    }
+    fn process(self: &var Self, head: packet.Packet, data: &[u8], now: u64) -> bool {
+        early data.len() == 0 => false
+        early !self.link.queue.book.fresh(head.level, head.number) => true
+        let at: usize = 0
+        let active = false
+        loop {
+            early at == data.len() || self.closed => break
+            const item = frame.parse(&data[at..])
+            early item.end == 0 || !allowed(item.kind, head.level) => false
+            early !self.apply(head, &data[at..at + item.end], now) => false
+            active = active || !quiet(item.kind)
+            at += item.end
+        }
+        self.link.queue.book.record(head.level, head.number, active)
+        true
+    }
+    pub fn feed(self: &var Self, wire: &var [u8], now: u64) -> bool {
+        early self.closed || wire.len() == 0 => false
+        let at: usize = 0
+        loop {
+            early at == wire.len() || self.closed => break true
+            const head = self.link.open(&var wire[at..])
+            early head.size == 0 => break false
+            early !self.process(head, &wire[at + head.start..at + head.end], now) => break self.stop(false)
+            at += head.size
+        }
+    }
+    pub fn poll(self: &var Self, now: u64, output: &var [u8]) -> usize {
+        early self.closed => 0
+        early self.closing != integer.invalid => self.finish(output)
+        self.update()
+        self.link.poll(now, output)
+    }
+    fn finish(self: &var Self, output: &var [u8]) -> usize {
+        const size = self.link.close(self.closing, output)
+        early size == 0 => 0
+        self.closed = true
+        self.link.drop()
+        size
+    }
+}

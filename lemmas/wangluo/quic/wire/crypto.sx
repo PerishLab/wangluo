@@ -1,0 +1,132 @@
+import enigma.cipher.{aead, aes, chacha, gcm, packet}
+import enigma.derive
+import wangluo.quic.wire.{header, integer}
+import wangluo.secure.{alert, hkdf}
+
+const none: [u8; 0] = []
+const room: usize = 1200
+
+pub struct Material {
+    pub client: hkdf.Material
+    pub server: hkdf.Material
+}
+
+Material : Copy {}
+
+pub struct Plain {
+    pub number: u64
+    pub start: usize
+    pub stop: usize
+}
+
+Plain : Copy {}
+
+pub fn initial(target: &[u8]) -> Material {
+    const salt: [u8; 20] = [0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a]
+    const client: [u8; 9] = [99, 108, 105, 101, 110, 116, 32, 105, 110]
+    const server: [u8; 9] = [115, 101, 114, 118, 101, 114, 32, 105, 110]
+    const secret = derive.Small.extract(&salt, target).bytes()
+    const seed = hkdf.Seed.from(&secret)
+    const left = seed.label(&client, &none)
+    const right = seed.label(&server, &none)
+    keys(&left, &right, alert.Suite.block.raw())
+}
+
+pub fn keys(left: &[u8], right: &[u8], suite: u16) -> Material {
+    Material { client: hkdf.Seed.from(left).packet(suite), server: hkdf.Seed.from(right).packet(suite) }
+}
+
+fn apply(key: &[u8], sample: &[u8], mask: &var [u8]) -> bool {
+    early key.len() == 16 => aes.Key.start(key).block(sample, &var mask[..16])
+    early key.len() != 32 => false
+    chacha.Stream.start(key, &sample[4..]).block(packet.load(sample, 0), mask)
+}
+
+fn bits(first: u8) -> u8 {
+    early (first & 128) == 0 => 31
+    15
+}
+
+struct Point {
+    at: usize
+    seal: bool
+}
+
+fn cover(key: hkdf.Material, point: Point, wire: &var [u8]) -> usize {
+    const at = point.at
+    const seal = point.seal
+    early !key.valid || key.width > 32 => 0
+    early at == 0 || at > wire.len() || wire.len() - at < 20 => 0
+    let mask: [u8; 64] = [0; 64]
+    early !apply(&key.mask[..key.width], &wire[at + 4..at + 20], &var mask) => 0
+    const before = wire[0]
+    wire[0] = before ^ (mask[0] & bits(before))
+    const size = width(seal, before, wire[0])
+    for index in 0..size {
+        wire[at + index] = wire[at + index] ^ mask[1 + index]
+    }
+    size
+}
+
+fn width(seal: bool, before: u8, after: u8) -> usize {
+    early seal => (before & 3).into<usize>() + 1
+    (after & 3).into<usize>() + 1
+}
+
+fn nonce(base: [u8; 12], number: u64) -> [u8; 12] {
+    let vector = base
+    for index in 0..8 {
+        const shift = (index * 8).as<u64>()
+        vector[11 - index] = vector[11 - index] ^ ((number >> shift) & 255).as<u8>()
+    }
+    vector
+}
+
+fn protect(input: packet.Input, data: &var [u8], code: &var [u8]) -> bool {
+    early input.key.len() == 16 => gcm.protect(data, input, code)
+    aead.protect(data, input, code)
+}
+
+fn recover(input: packet.Input, data: &var [u8], code: packet.Tag) -> bool {
+    early input.key.len() == 16 => gcm.recover(data, input, code)
+    aead.recover(data, input, code)
+}
+
+pub fn seal(key: hkdf.Material, number: u64, start: usize, wire: &var [u8]) -> bool {
+    early !key.valid || number > integer.limit => false
+    early start > room || start < 2 || wire.len() < start + header.tag => false
+    const size = (wire[0] & 3).into<usize>() + 1
+    early start <= size || wire.len() - start + size < 20 => false
+    early (key.width != 16 && key.width != 32) => false
+    let head: [u8; 1200] = [0; 1200]
+    head[..start].copy(&wire[..start])
+    const vector = nonce(key.vector, number)
+    const input = packet.Input { key: &key.key[..key.width], nonce: &vector, aad: &head[..start] }
+    let code: [u8; 16] = [0; 16]
+    const stop = wire.len() - header.tag
+    early !protect(input, &var wire[start..stop], &var code) => false
+    wire[stop..].copy(&code)
+    cover(key, Point { at: start - size, seal: true }, wire) == size
+}
+
+pub fn open(key: hkdf.Material, expected: u64, at: usize, wire: &var [u8]) -> Plain {
+    const bad = Plain { number: integer.invalid, start: 0, stop: 0 }
+    const size = cover(key, Point { at, seal: false }, wire)
+    early size == 0 || at + size > room => bad
+    let low: u64 = 0
+    for index in 0..size {
+        low = (low << 8) | wire[at + index].into<u64>()
+    }
+    const number = header.restore(expected, low, size)
+    early number > integer.limit => bad
+    const start = at + size
+    let head: [u8; 1200] = [0; 1200]
+    head[..start].copy(&wire[..start])
+    const vector = nonce(key.vector, number)
+    const input = packet.Input { key: &key.key[..key.width], nonce: &vector, aad: &head[..start] }
+    const stop = wire.len() - header.tag
+    let code: [u8; 16] = [0; 16]
+    code.copy(&wire[stop..])
+    early !recover(input, &var wire[start..stop], packet.Tag { bytes: &code }) => bad
+    Plain { number, start, stop }
+}

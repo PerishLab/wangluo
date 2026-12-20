@@ -1,0 +1,181 @@
+import wangluo.quic.wire.integer
+
+pub enum Kind: u8 {
+    padding = 0
+    ping = 1
+    receipt = 2
+    count = 3
+    reset = 4
+    stop = 5
+    crypto = 6
+    token = 7
+    stream = 8
+    maximum = 16
+    window = 17
+    both = 18
+    single = 19
+    blocked = 20
+    limit = 21
+    double = 22
+    simple = 23
+    issue = 24
+    retire = 25
+    challenge = 26
+    response = 27
+    close = 28
+    reason = 29
+    done = 30
+    gram = 48
+    sized = 49
+}
+
+Kind : Copy {}
+
+pub struct Frame {
+    pub kind: u8
+    pub number: u64
+    pub offset: u64
+    pub value: u64
+    pub start: usize
+    pub end: usize
+}
+
+Frame : Copy {}
+
+pub struct Range {
+    pub low: u64
+    pub high: u64
+}
+
+Range : Copy {}
+
+fn invalid(kind: u8) -> Frame {
+    Frame { kind, number: 0, offset: 0, value: 0, start: 0, end: 0 }
+}
+
+pub fn make(kind: u8, number: u64, offset: u64, value: u64) -> Frame {
+    Frame { kind, number, offset, value, start: 0, end: 0 }
+}
+
+pub fn stream(kind: u8) -> bool {
+    kind >= Kind.stream.raw() && kind < Kind.maximum.raw()
+}
+
+fn sized(kind: u8) -> bool {
+    early stream(kind) => (kind & 2) != 0
+    const close = kind == Kind.close.raw() || kind == Kind.reason.raw()
+    early close || kind == Kind.sized.raw() => true
+    kind == Kind.crypto.raw() || kind == Kind.token.raw()
+}
+
+fn fields(kind: u8) -> usize {
+    const table: [u8; 31] = [0, 0, 3, 3, 3, 2, 1, 0, 1, 1, 1, 1, 2, 2, 2, 2, 1, 2, 1, 1, 1, 2, 1, 1, 2, 1, 0, 0, 2, 1, 0]
+    early kind.into<usize>() < table.len() => table[kind.into<usize>()].into<usize>()
+    0
+}
+
+fn known(kind: u8) -> bool {
+    kind <= Kind.done.raw() || kind == Kind.gram.raw() || kind == Kind.sized.raw()
+}
+
+pub fn next(data: &[u8], cursor: &var integer.Cursor, high: u64) -> Range {
+    const size = cursor.take(data)
+    early size > high => Range { low: integer.invalid, high }
+    Range { low: high - size, high }
+}
+
+pub fn lower(data: &[u8], cursor: &var integer.Cursor, low: u64) -> u64 {
+    const gap = cursor.take(data)
+    early low < 2 || gap > low - 2 => integer.invalid
+    low - gap - 2
+}
+
+Frame : Self {
+    pub fn ranges(self: Self, data: &[u8]) -> usize {
+        let cursor = integer.Cursor { at: self.start }
+        let high = self.number
+        for index in 0..self.value.as<usize>() + 1 {
+            const range = next(data, &var cursor, high)
+            early range.low == integer.invalid => 0
+            early index.into<u64>() == self.value => self.tail(data, cursor)
+            high = lower(data, &var cursor, range.low)
+            early high == integer.invalid => 0
+        }
+        0
+    }
+    fn tail(self: Self, data: &[u8], start: integer.Cursor) -> usize {
+        early self.kind == Kind.receipt.raw() => start.at
+        let cursor = start
+        for index in 0..3 {
+            early cursor.take(data) == integer.invalid => 0
+        }
+        cursor.at
+    }
+    fn size(self: Self, data: &[u8], cursor: &var integer.Cursor) -> u64 {
+        early sized(self.kind) => cursor.take(data)
+        early stream(self.kind) || self.kind == Kind.gram.raw() => (data.len() - cursor.at).into<u64>()
+        const path = self.kind == Kind.challenge.raw() || self.kind == Kind.response.raw()
+        early path => 8
+        early self.kind != Kind.issue.raw() => 0
+        early cursor.at >= data.len() || self.offset > self.number => integer.invalid
+        const size = data[cursor.at]
+        cursor.at += 1
+        early size == 0 || size > 20 => integer.invalid
+        size.into<u64>() + 16
+    }
+    pub fn write(self: Self, body: &[u8], output: &var [u8]) -> usize {
+        early output.len() == 0 || !known(self.kind) => 0
+        output[0] = self.kind
+        let cursor = integer.Cursor { at: 1 }
+        const count = fields(self.kind)
+        early count > 0 && !cursor.put(self.number, output) => 0
+        early count > 1 && !cursor.put(self.offset, output) => 0
+        early count > 2 && !cursor.put(self.value, output) => 0
+        early sized(self.kind) && !cursor.put(body.len().into<u64>(), output) => 0
+        early self.kind == Kind.issue.raw() && !issue(body.len(), &var cursor, output) => 0
+        early body.len() > output.len() - cursor.at => 0
+        const end = cursor.at + body.len()
+        output[cursor.at..end].copy(body)
+        early parse(&output[..end]).end != end => 0
+        end
+    }
+}
+
+fn issue(size: usize, cursor: &var integer.Cursor, output: &var [u8]) -> bool {
+    early size < 17 || size > 36 || cursor.at == output.len() => false
+    output[cursor.at] = (size - 16).as<u8>()
+    cursor.at += 1
+    true
+}
+
+pub fn parse(data: &[u8]) -> Frame {
+    early data.len() == 0 || !known(data[0]) => invalid(255)
+    const kind = data[0]
+    const count = fields(kind)
+    let cursor = integer.Cursor { at: 1 }
+    const number = field(data, &var cursor, count, 1)
+    const offset = field(data, &var cursor, count, 2)
+    const value = field(data, &var cursor, count, 3)
+    early number == integer.invalid || offset == integer.invalid || value == integer.invalid => invalid(255)
+    let item = make(kind, number, offset, value)
+    early kind == Kind.receipt.raw() || kind == Kind.count.raw() => ranges(item, cursor.at, data)
+    const size = item.size(data, &var cursor)
+    early size > (data.len() - cursor.at).into<u64>() => invalid(255)
+    early kind == Kind.token.raw() && size == 0 => invalid(255)
+    early stream(kind) && offset > integer.limit - size => invalid(255)
+    early kind == Kind.crypto.raw() && number > integer.limit - size => invalid(255)
+    item.start = cursor.at
+    item.end = cursor.at + size.as<usize>()
+    item
+}
+
+fn field(data: &[u8], cursor: &var integer.Cursor, count: usize, index: usize) -> u64 {
+    early count >= index => cursor.take(data)
+    0
+}
+
+fn ranges(item: Frame, start: usize, data: &[u8]) -> Frame {
+    early item.value > data.len().into<u64>() => invalid(255)
+    const head = Frame { start, ..item }
+    Frame { end: head.ranges(data), ..head }
+}

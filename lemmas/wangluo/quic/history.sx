@@ -1,0 +1,94 @@
+import wangluo.quic.wire.{frame, integer}
+
+const depth: u64 = 256
+const size: usize = 256
+
+pub struct Space {
+    pub sent: u64
+    pub top: u64
+    pub received: u64
+    pub pending: bool
+    pub time: u64
+}
+
+Space : Copy {}
+
+pub struct Book {
+    slots: List<u64>
+    spaces: [Space; 3]
+}
+
+fn index(level: usize, number: u64) -> usize {
+    level * size + (number % depth).as<usize>()
+}
+
+Book : Self {
+    pub fn create() -> Book {
+        const space = Space { sent: 0, top: 0, received: 0, pending: false, time: 0 }
+        Book { slots: List.filled(size * 3, integer.invalid), spaces: [space; 3] }
+    }
+    pub fn get(self: &Self, level: usize) -> Space {
+        self.spaces[level]
+    }
+    pub fn issue(self: &var Self, level: usize) -> u64 {
+        let space = self.spaces[level]
+        const number = space.sent
+        space.sent += 1
+        self.spaces[level] = space
+        number
+    }
+    pub fn confirm(self: &var Self, level: usize, number: u64) -> bool {
+        let space = self.spaces[level]
+        early number >= space.sent => false
+        space.top = integer.maximum(space.top, number + 1)
+        self.spaces[level] = space
+        true
+    }
+    pub fn fresh(self: &Self, level: usize, number: u64) -> bool {
+        early number + depth < self.spaces[level].received => false
+        self.slots[index(level, number)] != number
+    }
+    pub fn record(self: &var Self, level: usize, number: u64, active: bool) {
+        let space = self.spaces[level]
+        space.received = integer.maximum(space.received, number + 1)
+        space.pending = space.pending || active
+        self.spaces[level] = space
+        self.slots[index(level, number)] = number
+    }
+    pub fn receipt(self: &var Self, level: usize, output: &var [u8]) -> usize {
+        let space = self.spaces[level]
+        early !space.pending => 0
+        const top = space.received - 1
+        let bytes: [u8; 512] = [0; 512]
+        let cursor = integer.Cursor { at: 0 }
+        let at: u64 = 0
+        let count: u64 = 0
+        let last: u64 = 0
+        loop {
+            early at > top || at >= depth => break
+            const start = self.run(level, at, false)
+            early start > top || start >= depth => break
+            early count > 0 && !cursor.put(start - last - 1, &var bytes) => 0
+            at = self.run(level, start, true)
+            early !cursor.put(at - start - 1, &var bytes) => 0
+            last = at
+            count += 1
+        }
+        early count == 0 => 0
+        const item = frame.make(frame.Kind.receipt.raw(), top, 0, count - 1)
+        const used = item.write(&bytes[..cursor.at], output)
+        space.pending = used == 0
+        self.spaces[level] = space
+        used
+    }
+    fn run(self: &Self, level: usize, start: u64, present: bool) -> u64 {
+        const top = self.spaces[level].received - 1
+        let at = start
+        loop {
+            early at > top || at >= depth => break
+            early self.fresh(level, top - at) == present => break
+            at += 1
+        }
+        at
+    }
+}
