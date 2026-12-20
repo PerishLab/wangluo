@@ -1,0 +1,295 @@
+import wangluo.client.port
+import wangluo.quic.edge.{slot, wire}
+import wangluo.quic.stream
+import wangluo.quic.wire.integer
+
+const zero: u8 = 0
+const ceiling: u64 = 18446744073709551615
+
+pub struct Host {
+    socket: wire.Socket
+    clock: wire.Clock
+    profile: slot.Profile
+    scratch: List<u8>
+}
+
+pub view Server {
+    host: &var Host
+    slots: &var [slot.Slot]
+}
+
+view Lease {
+    slot: &var slot.Slot
+}
+
+view Peek {
+    slot: &slot.Slot
+}
+
+struct Event {
+    peer: wire.Peer
+    size: usize
+    now: u64
+}
+
+Event : Copy {}
+
+Host : Self {
+    pub fn bind(address: port.Address, identity: wire.Identity) -> Result<Host, Fault> {
+        switch slot.Profile.create(identity) {
+            Option.none => Result.err(Fault.denied)
+            Option.some(profile) => {
+                const clock = wire.Clock.open()?
+                const socket = wire.Socket.bind(address)?
+                Result.ok(Host { socket, clock, profile, scratch: List.filled(wire.Limit.frame.raw() * 2, zero) })
+            }
+        }
+    }
+    pub fn local(self: &Self) -> port.Address {
+        self.socket.local()
+    }
+    pub fn close(self: Self) -> Result<usize, Fault> {
+        self.socket.close()
+    }
+    fn now(self: &Self) -> Result<u64, Fault> {
+        self.clock.now()
+    }
+    fn due(self: &Self, deadline: u64, limit: u64) -> Result<u64, Fault> {
+        self.clock.due(deadline, limit)
+    }
+    fn inspect(self: &Self, size: usize) -> wire.Probe {
+        const span = wire.Limit.frame.raw()
+        wire.inspect(&self.scratch[span..span + size])
+    }
+    fn spawn(self: &Self, probe: wire.Probe, peer: wire.Peer, target: &var slot.Slot) -> Result<bool, Fault> {
+        self.profile.spawn(probe, peer, target)
+    }
+    fn feed(self: &var Self, target: &var slot.Slot, item: Event) -> usize {
+        const span = wire.Limit.frame.raw()
+        early target.feed(&var self.scratch[span..span + item.size], item.peer, item.now) => 1
+        0
+    }
+    fn poll(self: &var Self, target: &var slot.Slot, now: u64) -> usize {
+        const span = wire.Limit.frame.raw()
+        target.poll(now, &var self.scratch[..span])
+    }
+    fn pull(self: &var Self, peer: &var wire.Peer, due: u64) -> Result<usize, Fault> {
+        const span = wire.Limit.frame.raw()
+        self.socket.pull(peer, &var self.scratch[span..span * 2], due)
+    }
+    async fn collect(self: &var Self, peer: &var wire.Peer, due: u64) -> Result<usize, Fault> {
+        const span = wire.Limit.frame.raw()
+        self.socket.collect(peer, &var self.scratch[span..span * 2], due).await
+    }
+    fn push(self: &var Self, peer: &wire.Peer, size: usize) -> Result<usize, Fault> {
+        self.socket.push(peer, &self.scratch[..size], 0)
+    }
+    async fn deliver(self: &var Self, peer: &wire.Peer, size: usize, due: u64) -> Result<usize, Fault> {
+        self.socket.deliver(peer, &self.scratch[..size], due).await
+    }
+}
+
+Server : Self {
+    pub fn create(host: &var Host, slots: &var [slot.Slot]) -> Server {
+        Server { host, slots }
+    }
+    pub fn local(self: &Self) -> port.Address {
+        self.host.local()
+    }
+    pub fn count(self: &Self) -> usize {
+        let total: usize = 0
+        for index in 0..self.slots.len() {
+            early (Peek { slot: &self.slots[index] }).slot.empty() => continue
+            total += 1
+        }
+        total
+    }
+    fn earliest(self: &Self) -> u64 {
+        let next = integer.invalid
+        for index in 0..self.slots.len() {
+            const value = (Peek { slot: &self.slots[index] }).slot.deadline()
+            early value == integer.invalid || value >= next => continue
+            next = value
+        }
+        next
+    }
+    pub fn deadline(self: &Self) -> Result<u64, Fault> {
+        const due = self.earliest()
+        early due == integer.invalid => Result.ok(0)
+        self.host.due(due, ceiling)
+    }
+    fn expire(self: &var Self, now: u64) {
+        for index in 0..self.slots.len() {
+            (Lease { slot: &var self.slots[index] }).slot.expire(now)
+        }
+    }
+    fn find(self: &Self, probe: wire.Probe) -> usize {
+        for index in 0..self.slots.len() {
+            early (Peek { slot: &self.slots[index] }).slot.matches(probe) => index
+        }
+        self.slots.len()
+    }
+    fn spare(self: &Self) -> usize {
+        for index in 0..self.slots.len() {
+            early (Peek { slot: &self.slots[index] }).slot.empty() => index
+        }
+        self.slots.len()
+    }
+    fn reject(self: &var Self, index: usize) -> Result<usize, Fault> {
+        (Lease { slot: &var self.slots[index] }).slot.release()
+        Result.ok(0)
+    }
+    fn ingest(self: &var Self, item: Event) -> Result<usize, Fault> {
+        const probe = self.host.inspect(item.size)
+        early !probe.valid => Result.ok(0)
+        const existing = self.find(probe)
+        early existing < self.slots.len() => Result.ok(self.host.feed(&var self.slots[existing], item))
+        early !probe.initial => Result.ok(0)
+        const open = self.spare()
+        early open >= self.slots.len() => Result.ok(0)
+        early !self.host.spawn(probe, item.peer, &var self.slots[open])? => Result.ok(0)
+        const count = self.host.feed(&var self.slots[open], item)
+        early count == 0 => self.reject(open)
+        Result.ok(count)
+    }
+    fn drain(self: &var Self) -> Result<usize, Fault> {
+        let from = wire.Peer { bytes: [0; 18], width: 0 }
+        let count: usize = 0
+        for turn in 0..wire.Limit.burst.raw() {
+            const size = self.host.pull(&var from, 0)?
+            early size == 0 => break
+            const now = self.host.now()?
+            count += self.ingest(Event { peer: from, size, now })?
+        }
+        Result.ok(count)
+    }
+    pub fn flush(self: &var Self) -> Result<usize, Fault> {
+        const now = self.host.now()?
+        let count: usize = 0
+        for index in 0..self.slots.len() {
+            const peer = (Peek { slot: &self.slots[index] }).slot.peer()
+            for turn in 0..wire.Limit.burst.raw() {
+                const size = self.host.poll(&var self.slots[index], now)
+                early size == 0 => break
+                const sent = self.host.push(&peer, size)?
+                early sent == 0 => break
+                count += 1
+            }
+        }
+        Result.ok(count)
+    }
+    pub async fn deliver(self: &var Self, due: u64) -> Result<usize, Fault> {
+        const now = self.host.now()?
+        let count: usize = 0
+        for index in 0..self.slots.len() {
+            const peer = (Peek { slot: &self.slots[index] }).slot.peer()
+            for turn in 0..wire.Limit.burst.raw() {
+                const size = self.host.poll(&var self.slots[index], now)
+                early size == 0 => break
+                const sent = self.host.deliver(&peer, size, due).await?
+                early sent == 0 => break
+                count += 1
+            }
+        }
+        Result.ok(count)
+    }
+    fn absorb(self: &var Self, got: usize, from: wire.Peer) -> Result<usize, Fault> {
+        early got == 0 => Result.ok(0)
+        const first = self.ingest(Event { peer: from, size: got, now: self.host.now()? })?
+        const more = self.drain()?
+        Result.ok(first + more)
+    }
+    pub fn drive(self: &var Self, due: u64) -> Result<usize, Fault> {
+        self.expire(self.host.now()?)
+        self.flush()?
+        const wait = self.host.due(self.earliest(), due)?
+        let from = wire.Peer { bytes: [0; 18], width: 0 }
+        const got = self.host.pull(&var from, wait)?
+        const count = self.absorb(got, from)?
+        self.expire(self.host.now()?)
+        self.flush()?
+        Result.ok(count)
+    }
+    pub async fn step(self: &var Self, due: u64) -> Result<usize, Fault> {
+        self.expire(self.host.now()?)
+        self.deliver(due).await?
+        const wait = self.host.due(self.earliest(), due)?
+        let from = wire.Peer { bytes: [0; 18], width: 0 }
+        const got = self.host.collect(&var from, wait).await?
+        const count = self.absorb(got, from)?
+        self.expire(self.host.now()?)
+        self.deliver(due).await?
+        Result.ok(count)
+    }
+    pub fn accept(self: &var Self) -> Option<usize> {
+        for index in 0..self.slots.len() {
+            early (Lease { slot: &var self.slots[index] }).slot.claim() => Option.some(index)
+        }
+        Option.none
+    }
+    pub fn closed(self: &Self) -> Option<usize> {
+        for index in 0..self.slots.len() {
+            early (Peek { slot: &self.slots[index] }).slot.stopped() => Option.some(index)
+        }
+        Option.none
+    }
+    pub fn release(self: &var Self, index: usize) -> bool {
+        early index >= self.slots.len() => false
+        (Lease { slot: &var self.slots[index] }).slot.release()
+        true
+    }
+    pub fn ready(self: &Self, index: usize) -> bool {
+        early index >= self.slots.len() => false
+        (Peek { slot: &self.slots[index] }).slot.ready()
+    }
+    pub fn confirmed(self: &Self, index: usize) -> bool {
+        early index >= self.slots.len() => false
+        (Peek { slot: &self.slots[index] }).slot.confirmed()
+    }
+    pub fn stopped(self: &Self, index: usize) -> bool {
+        early index >= self.slots.len() => false
+        (Peek { slot: &self.slots[index] }).slot.stopped()
+    }
+    pub fn peer(self: &Self, index: usize) -> wire.Peer {
+        early index >= self.slots.len() => wire.Peer { bytes: [0; 18], width: 0 }
+        (Peek { slot: &self.slots[index] }).slot.peer()
+    }
+    pub fn active(self: &Self, index: usize, number: u64) -> bool {
+        early index >= self.slots.len() => false
+        (Peek { slot: &self.slots[index] }).slot.active(number)
+    }
+    pub fn protocol(self: &Self, index: usize, output: &var [u8]) -> usize {
+        early index >= self.slots.len() => 0
+        (Peek { slot: &self.slots[index] }).slot.protocol(output)
+    }
+    pub fn open(self: &var Self, index: usize, single: bool) -> u64 {
+        early index >= self.slots.len() => integer.invalid
+        (Lease { slot: &var self.slots[index] }).slot.open(single)
+    }
+    pub fn write(self: &var Self, index: usize, number: u64, data: &[u8]) -> Option<usize> {
+        early index >= self.slots.len() => Option.none
+        (Lease { slot: &var self.slots[index] }).slot.write(number, data, false)
+    }
+    pub fn finish(self: &var Self, index: usize, number: u64, data: &[u8]) -> Option<usize> {
+        early index >= self.slots.len() => Option.none
+        (Lease { slot: &var self.slots[index] }).slot.write(number, data, true)
+    }
+    pub fn read(self: &var Self, index: usize, number: u64, output: &var [u8]) -> stream.Read {
+        early index >= self.slots.len() => stream.Read { size: 0, done: false, reset: false }
+        (Lease { slot: &var self.slots[index] }).slot.read(number, output)
+    }
+    pub fn send(self: &var Self, index: usize, data: &[u8]) -> bool {
+        early index >= self.slots.len() => false
+        (Lease { slot: &var self.slots[index] }).slot.send(data)
+    }
+    pub fn receive(self: &var Self, index: usize, output: &var [u8]) -> Option<usize> {
+        early index >= self.slots.len() => Option.none
+        (Lease { slot: &var self.slots[index] }).slot.receive(output)
+    }
+    pub fn stop(self: &var Self, index: usize, code: u64) -> Result<bool, Fault> {
+        early index >= self.slots.len() => Result.ok(false)
+        early !(Lease { slot: &var self.slots[index] }).slot.close(code) => Result.ok(false)
+        self.flush()?
+        Result.ok(true)
+    }
+}

@@ -1,0 +1,297 @@
+import clock
+import entropy
+import net
+import wangluo.client.port
+import wangluo.edge.socket
+import wangluo.endpoint
+import wangluo.name.text
+import wangluo.quic.wire.{header, integer, parameter}
+import wangluo.secure.alert
+
+pub enum Limit: usize {
+    frame = 2048
+    four = 6
+    six = 18
+    burst = 32
+    label = 64
+}
+
+Limit : Copy {}
+
+const unit: u64 = 1000000
+const ceiling: u64 = 18446744073709551615
+pub const suite: u16 = 4865
+
+pub struct Peer {
+    pub bytes: [u8; 18]
+    pub width: usize
+}
+
+Peer : Copy {}
+
+pub struct Probe {
+    pub valid: bool
+    pub initial: bool
+    pub target: [u8; 8]
+    pub source: [u8; 8]
+}
+
+Probe : Copy {}
+
+pub struct Clock {
+    wall: u64
+    base: u64
+}
+
+Clock : Copy {}
+
+pub struct Socket {
+    wire: net.Socket
+    address: port.Address
+    width: usize
+}
+
+pub view Target {
+    pub host: &[u8]
+    pub alpn: &[u8]
+    pub roots: &[u8]
+    pub limit: parameter.Limit
+    pub suite: u16
+}
+
+Target : Copy {}
+
+pub view Identity {
+    pub host: &[u8]
+    pub alpn: &[u8]
+    pub certificate: &[u8]
+    pub key: &[u8]
+    pub limit: parameter.Limit
+    pub suite: u16
+}
+
+Identity : Copy {}
+
+pub enum Cap: u64 {
+    total = 65536
+    stream = 16384
+    count = 8
+    gram = 1100
+}
+
+Cap : Copy {}
+
+pub fn limits(gram: u64) -> parameter.Limit {
+    parameter.Limit { total: Cap.total.raw(), stream: Cap.stream.raw(), count: Cap.count.raw(), gram }
+}
+
+pub fn any(family: text.Family) -> port.Address {
+    port.Address { host: text.Host { family, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments: [0; 8] } }, port: 0 }
+}
+
+pub fn protocol(name: &[u8], output: &var [u8]) -> usize {
+    early name.len() == 0 || name.len() > Limit.label.raw() => 0
+    early output.len() < name.len() + 1 => 0
+    output[0] = name.len().as<u8>()
+    output[1..1 + name.len()].copy(name)
+    name.len() + 1
+}
+
+pub fn fill(target: &var [u8]) -> Result<usize, Fault> {
+    const got = entropy.fill(target)?
+    early got != target.len() => Result.err(Fault.fault)
+    Result.ok(got)
+}
+
+fn kind(fault: Fault) -> u8 {
+    switch fault {
+        Fault.busy => 2
+        Fault.expired => 1
+        Fault.full => 1
+        Fault.end => 0
+        Fault.denied => 0
+        Fault.alien => 0
+        Fault.fault => 0
+        Fault.unknown => 0
+    }
+}
+
+fn four(raw: &[u8]) -> Option<port.Address> {
+    let octets: [u8; 4] = [0; 4]
+    octets.copy(&raw[..4])
+    const host = text.Host { family: text.Family.four, four: endpoint.Four { octets }, six: endpoint.Six { segments: [0; 8] } }
+    Option.some(port.Address { host, port: alert.load(raw, 4) })
+}
+
+fn decode(raw: &[u8], width: usize) -> Option<port.Address> {
+    early width == Limit.four.raw() => four(raw)
+    early width != Limit.six.raw() => Option.none
+    let segments: [u16; 8] = [0; 8]
+    for index in 0..8 {
+        segments[index] = alert.load(raw, index * 2)
+    }
+    const host = text.Host { family: text.Family.six, four: endpoint.Four { octets: [0; 4] }, six: endpoint.Six { segments } }
+    Option.some(port.Address { host, port: alert.load(raw, 16) })
+}
+
+fn short(data: &[u8]) -> Probe {
+    let probe = Probe { valid: true, initial: false, target: [0; 8], source: [0; 8] }
+    probe.target.copy(&data[1..9])
+    probe
+}
+
+pub fn inspect(data: &[u8]) -> Probe {
+    const empty = Probe { valid: false, initial: false, target: [0; 8], source: [0; 8] }
+    const head = header.parse(data, parameter.width)
+    early head.end == 0 || head.target != parameter.width => empty
+    early head.kind == header.Kind.live.raw() => short(data)
+    early head.source != parameter.width || data.len() < 23 => empty
+    let probe = Probe { valid: true, initial: head.kind == header.Kind.initial.raw() && data.len() >= header.minimum, target: [0; 8], source: [0; 8] }
+    probe.target.copy(&data[6..14])
+    probe.source.copy(&data[15..23])
+    probe
+}
+
+Peer : Self {
+    pub fn from(address: port.Address) -> Option<Peer> {
+        let bytes: [u8; 18] = [0; 18]
+        const width = socket.encode(address, &var bytes)
+        early width == 0 => Option.none
+        Option.some(Peer { bytes, width })
+    }
+    pub fn valid(self: &Self) -> bool {
+        self.width == Limit.four.raw() || self.width == Limit.six.raw()
+    }
+    pub fn same(self: &Self, other: &Peer) -> bool {
+        early self.width != other.width || self.width == 0 => false
+        alert.same(&self.bytes[..self.width], &other.bytes[..other.width])
+    }
+    pub fn address(self: &Self) -> Option<port.Address> {
+        decode(&self.bytes, self.width)
+    }
+}
+
+Clock : Self {
+    pub fn open() -> Result<Clock, Fault> {
+        const wall = clock.wall()? / unit
+        const base = clock.steady()?
+        Result.ok(Clock { wall, base })
+    }
+    pub fn now(self: &Self) -> Result<u64, Fault> {
+        const steady = clock.steady()?
+        Result.ok(self.wall + integer.elapsed(steady, self.base) / unit)
+    }
+    pub fn steady() -> Result<u64, Fault> {
+        clock.steady()
+    }
+    pub fn due(self: &Self, deadline: u64, limit: u64) -> Result<u64, Fault> {
+        early limit == 0 => Result.ok(0)
+        early deadline == integer.invalid => Result.ok(limit)
+        const now = self.now()?
+        early deadline <= now => Result.ok(0)
+        const current = clock.steady()?
+        const span = (deadline - now + 1) * unit
+        early ceiling - current < span || current + span >= limit => Result.ok(limit)
+        Result.ok(current + span)
+    }
+}
+
+fn finish(fault: Fault, wire: net.Socket) -> Result<Socket, Fault> {
+    switch net.close(wire) {
+        Result.ok(count) => Result.err(fault)
+        Result.err(other) => Result.err(fault)
+    }
+}
+
+fn pass(fault: Fault) -> Result<bool, Fault> {
+    early kind(fault) > 0 => Result.ok(false)
+    Result.err(fault)
+}
+
+fn soft(fault: Fault) -> Result<usize, Fault> {
+    early kind(fault) > 0 => Result.ok(0)
+    Result.err(fault)
+}
+
+fn wrap(raw: &[u8], width: usize, wire: net.Socket) -> Result<Socket, Fault> {
+    switch decode(raw, width) {
+        Option.some(local) => Result.ok(Socket { wire, address: local, width })
+        Option.none => finish(Fault.fault, wire)
+    }
+}
+
+Socket : Self {
+    pub fn bind(address: port.Address) -> Result<Socket, Fault> {
+        let raw: [u8; 18] = [0; 18]
+        const width = socket.encode(address, &var raw)
+        early width == 0 => Result.err(Fault.denied)
+        let wire = net.open(socket.kind(address, true))?
+        const ok = switch net.bind(&var wire, &raw[..width]) {
+            Result.ok(code) => code == 0
+            Result.err(fault) => false
+        }
+        early !ok => finish(Fault.fault, wire)
+        const got = switch net.local(&var wire, &var raw) {
+            Result.ok(size) => size
+            Result.err(fault) => 0
+        }
+        early got != width => finish(Fault.fault, wire)
+        wrap(&raw, width, wire)
+    }
+    pub fn open(family: text.Family) -> Result<Socket, Fault> {
+        Socket.bind(any(family))
+    }
+    pub fn local(self: &Self) -> port.Address {
+        self.address
+    }
+    fn wait(self: &var Self, fault: Fault, due: u64) -> Result<bool, Fault> {
+        early kind(fault) != 2 || due == 0 => pass(fault)
+        switch net.poll(&var self.wire) {
+            Result.ok(count) => Result.ok(true)
+            Result.err(other) => pass(other)
+        }
+    }
+    pub fn pull(self: &var Self, peer: &var Peer, target: &var [u8], due: u64) -> Result<usize, Fault> {
+        switch net.pull(&var self.wire, &var peer.bytes, target, due) {
+            Result.ok(got) => {
+                peer.width = got.peer
+                Result.ok(got.data)
+            }
+            Result.err(fault) => {
+                early due == 0 || !self.wait(fault, due)? => soft(fault)
+                self.pull(peer, target, 0)
+            }
+        }
+    }
+    pub fn push(self: &var Self, peer: &Peer, source: &[u8], due: u64) -> Result<usize, Fault> {
+        early !peer.valid() || peer.width != self.width => Result.err(Fault.denied)
+        switch net.push(&var self.wire, &peer.bytes[..peer.width], source, due) {
+            Result.ok(count) => Result.ok(count)
+            Result.err(fault) => {
+                early due == 0 || !self.wait(fault, due)? => soft(fault)
+                self.push(peer, source, 0)
+            }
+        }
+    }
+    pub async fn collect(self: &var Self, peer: &var Peer, target: &var [u8], due: u64) -> Result<usize, Fault> {
+        early due == 0 => self.pull(peer, target, 0)
+        switch net.collect(&var self.wire, &var peer.bytes, target, due).await {
+            Result.ok(got) => {
+                peer.width = got.peer
+                Result.ok(got.data)
+            }
+            Result.err(fault) => soft(fault)
+        }
+    }
+    pub async fn deliver(self: &var Self, peer: &Peer, source: &[u8], due: u64) -> Result<usize, Fault> {
+        early !peer.valid() || peer.width != self.width => Result.err(Fault.denied)
+        early due == 0 => self.push(peer, source, 0)
+        switch net.deliver(&var self.wire, &peer.bytes[..peer.width], source, due).await {
+            Result.ok(count) => Result.ok(count)
+            Result.err(fault) => soft(fault)
+        }
+    }
+    pub fn close(self: Self) -> Result<usize, Fault> {
+        net.close(self.wire)
+    }
+}

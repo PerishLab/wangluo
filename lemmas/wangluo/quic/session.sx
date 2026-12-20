@@ -98,6 +98,9 @@ Session : Self {
         early !self.ready() => integer.invalid
         self.bank.open(single)
     }
+    pub fn active(self: &Self, number: u64) -> bool {
+        self.ready() && self.bank.ready(number)
+    }
     pub fn write(self: &var Self, number: u64, data: &[u8], done: bool) -> Option<usize> {
         early !self.ready() => Option.none
         const item = self.bank.plan(number, data.len(), done)

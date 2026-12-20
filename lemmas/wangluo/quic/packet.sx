@@ -4,6 +4,7 @@ import wangluo.quic.wire.{crypto, frame, header, integer, parameter}
 import wangluo.secure.alert
 
 const none: [u8; 0] = []
+const blank: [u8; 8] = [0; 8]
 const width: usize = 4
 const limit: usize = 1200
 
@@ -59,13 +60,19 @@ fn payload(size: usize, level: usize) -> usize {
     size
 }
 
+fn check(path: parameter.Route, kind: u8, destination: &[u8], source: &[u8]) -> bool {
+    early !alert.same(destination, &path.client) => false
+    early kind == header.Kind.initial.raw() && alert.same(&path.server, &blank) => !alert.same(source, &blank)
+    alert.same(source, &path.server)
+}
+
 fn target(server: bool, path: parameter.Route, data: &[u8], head: header.Head) -> bool {
     early head.target != parameter.width => false
     early head.kind == header.Kind.live.raw() => short(server, path, &data[1..9])
     early head.source != parameter.width => false
     const destination = &data[6..14]
     const source = &data[15..23]
-    early !server => alert.same(destination, &path.client) && alert.same(source, &path.server)
+    early !server => check(path, head.kind, destination, source)
     early !alert.same(source, &path.client) => false
     early head.kind == header.Kind.initial.raw() => alert.same(destination, &path.origin)
     alert.same(destination, &path.server)
@@ -144,6 +151,10 @@ Link : Self {
         self.queue.sent(index, loss.Ticket { number, size, time: now, ..item })
         size
     }
+    fn adopt(self: &var Self, space: usize, wire: &[u8]) {
+        early self.core.state.server || space != 0 || !alert.same(&self.core.profile.path.server, &blank)
+        self.core.profile.path.server.copy(&wire[15..23])
+    }
     pub fn open(self: &var Self, wire: &var [u8]) -> Packet {
         const bad = Packet { level: 3, number: integer.invalid, start: 0, end: 0, size: 0 }
         const head = header.parse(wire, parameter.width)
@@ -156,6 +167,7 @@ Link : Self {
         const expected = self.queue.book.get(space).received
         const plain = crypto.open(key, expected, head.offset, &var wire[..head.end])
         early plain.start == 0 || reserved(wire[0], space) => bad
+        self.adopt(space, wire)
         self.budget += head.end.into<u64>() * 3
         Packet { level: space, number: plain.number, start: plain.start, end: plain.stop, size: head.end }
     }
